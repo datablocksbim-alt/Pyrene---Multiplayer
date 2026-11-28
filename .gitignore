@@ -1,0 +1,9 @@
+# Godot 4+ cache & local editor metadata
+.godot/
+
+# Reference gameplay recordings & scratch temp files (preserved in filesystem backup)
+Review/
+tmp/
+
+# Unintegrated nested Terrain 3D prototype project (deferred to next milestone)
+assets/terrain/Terrain 3D/

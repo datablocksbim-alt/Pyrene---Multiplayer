@@ -1,0 +1,672 @@
+class_name MatchSessionManager
+extends Node
+
+## 2-Player ENet session & authoritative combat coordinator.
+## Runs seamlessly in standalone/host mode by default, and supports live LAN/localhost
+## Host (:7777) and Join (127.0.0.1:7777) for 2 networked players.
+
+signal session_status_changed(status_text: String)
+signal local_player_spawned(player: HybridPlayer)
+
+const DEFAULT_PORT: int = 7777
+const MAX_CLIENTS: int = 3
+const SYNC_INTERVAL: float = 0.05 # 20 Hz actor state replication
+const SPAWN_POINTS: Array[Vector3] = [
+	Vector3(0.0, 0.35, 2.2),
+	Vector3(2.6, 0.35, 2.2),
+	Vector3(-2.6, 0.35, 2.2),
+]
+
+var arena_root: Node3D
+var chunk_store: VoxelChunkStore
+var chunk_renderer: VoxelChunkRenderer
+var physics_manager: VoxelPhysicsManager
+var voxel_adapter: VoxelImpactAdapter
+var smoke_manager: SmokeManager
+var noise_bus: NoiseEventBus
+
+## peer_id (int) -> HybridPlayer
+var players: Dictionary = {}
+var _throwable_seq: int = 0
+var _sync_accum: float = 0.0
+var _player_script: Script = preload("res://scripts/player/hybrid_player.gd")
+
+func setup(
+	p_arena: Node3D,
+	p_store: VoxelChunkStore,
+	p_renderer: VoxelChunkRenderer,
+	p_physics: VoxelPhysicsManager,
+	p_adapter: VoxelImpactAdapter,
+	p_smoke: SmokeManager
+) -> void:
+	arena_root = p_arena
+	chunk_store = p_store
+	chunk_renderer = p_renderer
+	physics_manager = p_physics
+	voxel_adapter = p_adapter
+	smoke_manager = p_smoke
+
+func _ready() -> void:
+	multiplayer.peer_connected.connect(_on_peer_connected)
+	multiplayer.peer_disconnected.connect(_on_peer_disconnected)
+	multiplayer.connected_to_server.connect(_on_connected_to_server)
+	multiplayer.connection_failed.connect(_on_connection_failed)
+	multiplayer.server_disconnected.connect(_on_server_disconnected)
+
+func bootstrap_from_cmdline() -> void:
+	var args: PackedStringArray = OS.get_cmdline_user_args()
+	if args.is_empty():
+		args = OS.get_cmdline_args()
+
+	var want_host: bool = false
+	var join_ip: String = ""
+	var port: int = DEFAULT_PORT
+
+	for arg in args:
+		if arg == "--host":
+			want_host = true
+		elif arg.begins_with("--join="):
+			join_ip = arg.trim_prefix("--join=").strip_edges()
+		elif arg == "--join":
+			join_ip = "127.0.0.1"
+		elif arg.begins_with("--port="):
+			port = int(arg.trim_prefix("--port="))
+
+	if want_host:
+		host_match(port)
+	elif not join_ip.is_empty():
+		join_match(join_ip, port)
+	else:
+		# Standalone authoritative local session (can promote to Host/Client anytime from Pause menu)
+		_spawn_or_get_player(1, true)
+		session_status_changed.emit("SOLO / READY TO HOST")
+
+func host_match(port: int = DEFAULT_PORT) -> Error:
+	_teardown_existing_session()
+	var peer := ENetMultiplayerPeer.new()
+	var err: Error = peer.create_server(port, MAX_CLIENTS)
+	if err != OK:
+		session_status_changed.emit("HOST FAILED (%d)" % err)
+		_spawn_or_get_player(1, true)
+		return err
+
+	multiplayer.multiplayer_peer = peer
+	_spawn_or_get_player(1, true)
+	session_status_changed.emit("HOSTING PORT %d (1/2)" % port)
+	return OK
+
+func join_match(address: String = "127.0.0.1", port: int = DEFAULT_PORT) -> Error:
+	_teardown_existing_session()
+	var peer := ENetMultiplayerPeer.new()
+	var err: Error = peer.create_client(address, port)
+	if err != OK:
+		session_status_changed.emit("JOIN FAILED (%d)" % err)
+		_spawn_or_get_player(1, true)
+		return err
+
+	multiplayer.multiplayer_peer = peer
+	session_status_changed.emit("CONNECTING %s:%d..." % [address, port])
+	return OK
+
+func get_player(peer_id: int) -> HybridPlayer:
+	return players.get(peer_id, null) as HybridPlayer
+
+func get_local_player() -> HybridPlayer:
+	var local_id: int = multiplayer.get_unique_id() if multiplayer.has_multiplayer_peer() else 1
+	return get_player(local_id)
+
+func submit_local_fire(
+	combatant: HybridPlayer,
+	shot_sequence: int,
+	client_tick: int,
+	aim_origin: Vector3,
+	aim_direction: Vector3
+) -> void:
+	if _is_authoritative():
+		_handle_fire_on_server(combatant.peer_id, shot_sequence, client_tick, aim_origin, aim_direction)
+	else:
+		request_fire.rpc_id(1, shot_sequence, client_tick, aim_origin, aim_direction)
+
+func submit_local_reload(combatant: HybridPlayer) -> void:
+	if _is_authoritative():
+		combatant.weapon_state.start_reload()
+	else:
+		request_reload.rpc_id(1)
+
+func submit_local_throw(
+	combatant: HybridPlayer,
+	aim_origin: Vector3,
+	throw_direction: Vector3,
+	grenade_kind: StringName = &"smoke"
+) -> void:
+	if _is_authoritative():
+		_handle_throw_on_server(combatant.peer_id, aim_origin, throw_direction, String(grenade_kind))
+	else:
+		request_throw.rpc_id(1, aim_origin, throw_direction, String(grenade_kind))
+
+func submit_egg_pickup(combatant: HybridPlayer, egg: GlowingEasterEgg) -> void:
+	if _is_authoritative():
+		_handle_egg_pickup_on_server(combatant.peer_id, egg)
+	else:
+		request_egg_pickup.rpc_id(1)
+
+func submit_egg_drop(combatant: HybridPlayer, egg: GlowingEasterEgg, drop_pos: Vector3) -> void:
+	if _is_authoritative():
+		_handle_egg_drop_on_server(combatant.peer_id, egg, drop_pos)
+	else:
+		request_egg_drop.rpc_id(1, drop_pos)
+
+func submit_terminal_activate(combatant: HybridPlayer, zone: ExtractionZoneController) -> void:
+	if _is_authoritative():
+		if zone != null and zone.activate_terminal(combatant.peer_id) and _has_remote_peers():
+			replicate_terminal_state.rpc(zone.state, zone.countdown_remaining)
+	else:
+		request_terminal_activate.rpc_id(1)
+
+@rpc("any_peer", "call_remote", "reliable")
+func request_egg_pickup() -> void:
+	if not multiplayer.is_server():
+		return
+	var sender: int = multiplayer.get_remote_sender_id()
+	var egg := _find_arena_egg()
+	_handle_egg_pickup_on_server(sender, egg)
+
+@rpc("any_peer", "call_remote", "reliable")
+func request_egg_drop(drop_pos: Vector3) -> void:
+	if not multiplayer.is_server():
+		return
+	var sender: int = multiplayer.get_remote_sender_id()
+	var egg := _find_arena_egg()
+	_handle_egg_drop_on_server(sender, egg, drop_pos)
+
+@rpc("any_peer", "call_remote", "reliable")
+func request_terminal_activate() -> void:
+	if not multiplayer.is_server():
+		return
+	var sender: int = multiplayer.get_remote_sender_id()
+	var p: HybridPlayer = get_player(sender)
+	var zone := _find_arena_extraction_zone()
+	if p != null and zone != null and zone.can_activate_terminal(p):
+		if zone.activate_terminal(sender) and _has_remote_peers():
+			replicate_terminal_state.rpc(zone.state, zone.countdown_remaining)
+
+func _handle_egg_pickup_on_server(peer_id: int, egg: GlowingEasterEgg) -> void:
+	var p: HybridPlayer = get_player(peer_id)
+	if p == null or egg == null or not egg.can_be_picked_up_by(p):
+		return
+	if egg.attach_to_carrier(p):
+		p.carried_egg = egg
+		if _has_remote_peers():
+			replicate_egg_state.rpc(peer_id, egg.global_position)
+
+func _handle_egg_drop_on_server(peer_id: int, egg: GlowingEasterEgg, drop_pos: Vector3) -> void:
+	if egg == null:
+		return
+	var p: HybridPlayer = get_player(peer_id)
+	if p != null:
+		p.clear_carried_egg_reference()
+	egg.drop_to_ground(drop_pos)
+	if _has_remote_peers():
+		replicate_egg_state.rpc(-1, egg.global_position)
+
+@rpc("authority", "call_remote", "reliable")
+func replicate_egg_state(carrier_peer: int, world_pos: Vector3) -> void:
+	var egg := _find_arena_egg()
+	if egg == null:
+		return
+	for pid: int in players:
+		var pl := players[pid] as HybridPlayer
+		if pl != null:
+			pl.clear_carried_egg_reference()
+	if carrier_peer > 0:
+		var cp: HybridPlayer = get_player(carrier_peer)
+		if cp != null and egg.attach_to_carrier(cp):
+			cp.carried_egg = egg
+	else:
+		egg.drop_to_ground(world_pos)
+
+@rpc("authority", "call_remote", "reliable")
+func replicate_terminal_state(new_state: int, remaining_sec: float) -> void:
+	var zone := _find_arena_extraction_zone()
+	if zone != null:
+		zone.state = new_state
+		zone.countdown_remaining = remaining_sec
+
+func _find_arena_egg() -> GlowingEasterEgg:
+	if arena_root == null:
+		return null
+	for n in arena_root.get_tree().get_nodes_in_group(&"easter_egg"):
+		if n is GlowingEasterEgg:
+			return n as GlowingEasterEgg
+	return null
+
+func _find_arena_extraction_zone() -> ExtractionZoneController:
+	if arena_root == null:
+		return null
+	return arena_root.get_node_or_null("ExtractionZone") as ExtractionZoneController
+
+@rpc("any_peer", "call_remote", "reliable")
+func request_fire(
+	shot_sequence: int,
+	client_tick: int,
+	aim_origin: Vector3,
+	aim_direction: Vector3
+) -> void:
+	if not multiplayer.is_server():
+		return
+	var sender: int = multiplayer.get_remote_sender_id()
+	_handle_fire_on_server(sender, shot_sequence, client_tick, aim_origin, aim_direction)
+
+@rpc("any_peer", "call_remote", "reliable")
+func request_reload() -> void:
+	if not multiplayer.is_server():
+		return
+	var sender: int = multiplayer.get_remote_sender_id()
+	var combatant: HybridPlayer = get_player(sender)
+	if combatant != null and combatant.vitals.is_alive():
+		combatant.weapon_state.start_reload()
+
+@rpc("any_peer", "call_remote", "reliable")
+func request_throw(aim_origin: Vector3, throw_direction: Vector3, kind_str: String = "smoke") -> void:
+	if not multiplayer.is_server():
+		return
+	var sender: int = multiplayer.get_remote_sender_id()
+	_handle_throw_on_server(sender, aim_origin, throw_direction, kind_str)
+
+func _handle_fire_on_server(
+	sender_id: int,
+	shot_sequence: int,
+	_client_tick: int,
+	aim_origin: Vector3,
+	aim_direction: Vector3
+) -> void:
+	var combatant: HybridPlayer = get_player(sender_id)
+	if combatant == null or not combatant.vitals.is_alive():
+		return
+	if sender_id != 1 and not combatant.weapon_state.can_fire():
+		return
+	if not _is_plausible_aim(combatant, aim_origin, aim_direction):
+		return
+
+	if sender_id != 1:
+		combatant.weapon_state.consume_round()
+
+	var muzzle_pos: Vector3 = combatant.get_muzzle_global_position()
+	var space: PhysicsDirectSpaceState3D = arena_root.get_world_3d().direct_space_state
+	var shot: Dictionary = ShotResolver.resolve_shot(
+		space,
+		aim_origin,
+		aim_direction,
+		muzzle_pos,
+		combatant.shot_range,
+		7,
+		[combatant.get_rid()]
+	)
+
+	var hit: Dictionary = shot["hit"] as Dictionary
+	var end_point: Vector3 = shot["end"] as Vector3
+	var shot_dir: Vector3 = shot["direction"] as Vector3
+	var show_tracer: bool = true
+	var has_impact: bool = not hit.is_empty()
+	var impact_normal: Vector3 = Vector3.UP
+	var surface_type: StringName = &"none"
+
+	if has_impact:
+		impact_normal = hit["normal"] as Vector3
+		var info: Dictionary = ShotResolver.classify_hit(hit, chunk_store)
+		var category: StringName = info["category"] as StringName
+		surface_type = info["surface_type"] as StringName
+
+		if category == &"character":
+			var target_vitals := info["vitals"] as HealthVitals
+			if target_vitals != null and target_vitals != combatant.vitals:
+				var hit_kind: StringName = target_vitals.apply_damage(
+					combatant.weapon_state.base_damage,
+					sender_id
+				)
+				if hit_kind != &"none":
+					_notify_hit_marker(sender_id, hit_kind)
+		elif category == &"voxel" and voxel_adapter != null:
+			var v_res: Dictionary = voxel_adapter.process_authoritative_shot(
+				end_point,
+				impact_normal,
+				shot_dir,
+				combatant.weapon_state.voxel_shot_energy
+			)
+			if bool(v_res.get("authorized", false)) and _has_remote_peers():
+				replicate_voxel_impact.rpc(
+					v_res["target_pos"] as Vector3,
+					v_res["hit_normal"] as Vector3,
+					v_res["impulse"] as Vector3,
+					float(v_res["energy"])
+				)
+
+	# Local host visual impact & tracer if sender is local or remote
+	if sender_id == 1:
+		if has_impact:
+			ImpactEffect.spawn_impact_fx(arena_root, end_point, impact_normal, surface_type)
+		if show_tracer:
+			BulletTracer.spawn_tracer_in_scene(arena_root, muzzle_pos, end_point)
+	else:
+		combatant.play_remote_fire_fx()
+		if show_tracer:
+			BulletTracer.spawn_tracer_in_scene(arena_root, muzzle_pos, end_point)
+		if has_impact:
+			ImpactEffect.spawn_impact_fx(arena_root, end_point, impact_normal, surface_type)
+
+	if _has_remote_peers():
+		replicate_shot_fx.rpc(
+			sender_id,
+			muzzle_pos,
+			end_point,
+			has_impact,
+			impact_normal,
+			String(surface_type),
+			show_tracer
+		)
+
+func _handle_throw_on_server(
+	sender_id: int,
+	aim_origin: Vector3,
+	throw_direction: Vector3,
+	kind_str: String = "smoke"
+) -> void:
+	var combatant: HybridPlayer = get_player(sender_id)
+	if combatant == null or not combatant.vitals.is_alive():
+		return
+	var kind_sn := StringName(kind_str)
+	if sender_id != 1 and not combatant.consume_grenade_charge(kind_sn):
+		return
+	if throw_direction.length_squared() < 0.01:
+		return
+
+	var clean_dir: Vector3 = throw_direction.normalized()
+	var spawn_origin: Vector3 = combatant.get_throw_origin()
+	if aim_origin.distance_to(spawn_origin) <= 2.5:
+		spawn_origin = spawn_origin.lerp(aim_origin, 0.35)
+
+	_throwable_seq += 1
+	var proj_name: String = "Grenade_%d" % _throwable_seq
+	var inherited: Vector3 = combatant.velocity
+
+	var proj := _create_throwable_node(proj_name, spawn_origin, kind_sn)
+	proj.launch(clean_dir, inherited)
+
+	if sender_id != 1:
+		combatant.play_remote_throw_anim()
+
+	if _has_remote_peers():
+		replicate_throw_spawn.rpc(sender_id, proj_name, spawn_origin, clean_dir, inherited, kind_str)
+
+func _create_throwable_node(
+	proj_name: String,
+	spawn_origin: Vector3,
+	kind_sn: StringName = &"smoke"
+) -> ThrowableProjectile:
+	var proj := ThrowableProjectile.new()
+	proj.name = proj_name
+	proj.grenade_kind = kind_sn
+	proj.smoke_manager = smoke_manager
+	proj.voxel_adapter = voxel_adapter
+	proj.noise_bus = noise_bus
+	proj.set_multiplayer_authority(1)
+	arena_root.add_child(proj)
+	proj.global_position = spawn_origin
+	return proj
+
+func _notify_hit_marker(attacker_peer: int, hit_kind: StringName) -> void:
+	if attacker_peer == 1 or not _has_remote_peers():
+		var local_p: HybridPlayer = get_player(1)
+		if local_p != null:
+			local_p.notify_confirmed_hit(hit_kind)
+	else:
+		confirm_hit_marker.rpc_id(attacker_peer, String(hit_kind))
+
+@rpc("authority", "call_remote", "reliable")
+func confirm_hit_marker(hit_kind_str: String) -> void:
+	var local_p: HybridPlayer = get_local_player()
+	if local_p != null:
+		local_p.notify_confirmed_hit(StringName(hit_kind_str))
+
+@rpc("authority", "call_remote", "unreliable_ordered")
+func replicate_shot_fx(
+	shooter_id: int,
+	muzzle_pos: Vector3,
+	end_point: Vector3,
+	has_impact: bool,
+	impact_normal: Vector3,
+	surface_str: String,
+	show_tracer: bool
+) -> void:
+	var my_id: int = multiplayer.get_unique_id()
+	if shooter_id != my_id:
+		var remote_p: HybridPlayer = get_player(shooter_id)
+		if remote_p != null:
+			remote_p.play_remote_fire_fx()
+		if show_tracer:
+			BulletTracer.spawn_tracer_in_scene(arena_root, muzzle_pos, end_point)
+	if has_impact:
+		ImpactEffect.spawn_impact_fx(arena_root, end_point, impact_normal, StringName(surface_str))
+
+@rpc("authority", "call_remote", "reliable")
+func replicate_voxel_impact(
+	target_pos: Vector3,
+	hit_normal: Vector3,
+	impulse: Vector3,
+	energy: float
+) -> void:
+	if voxel_adapter != null:
+		voxel_adapter.apply_replicated_impact(target_pos, hit_normal, impulse, energy)
+
+@rpc("authority", "call_remote", "reliable")
+func replicate_throw_spawn(
+	thrower_id: int,
+	proj_name: String,
+	spawn_origin: Vector3,
+	clean_dir: Vector3,
+	inherited_vel: Vector3,
+	kind_str: String = "smoke"
+) -> void:
+	var my_id: int = multiplayer.get_unique_id()
+	if thrower_id != my_id:
+		var remote_p: HybridPlayer = get_player(thrower_id)
+		if remote_p != null:
+			remote_p.play_remote_throw_anim()
+	if arena_root.get_node_or_null(proj_name) == null:
+		var proj := _create_throwable_node(proj_name, spawn_origin, StringName(kind_str))
+		proj.launch_visual_replica(clean_dir, inherited_vel)
+
+func _physics_process(delta: float) -> void:
+	if not multiplayer.has_multiplayer_peer():
+		return
+	_sync_accum += delta
+	if _sync_accum < SYNC_INTERVAL:
+		return
+	_sync_accum = 0.0
+
+	if multiplayer.is_server():
+		if arena_root != null and "_remaining_sec" in arena_root:
+			broadcast_match_clock.rpc(float(arena_root.get("_remaining_sec")))
+		for pid: int in players:
+			var p := players[pid] as HybridPlayer
+			if p == null:
+				continue
+			broadcast_actor_state.rpc(
+				pid,
+				p.global_position,
+				p.velocity,
+				p.rotation.y,
+				p.get_pitch(),
+				p.pack_motion_flags(),
+				p.vitals.shield,
+				p.vitals.health,
+				p.weapon_state.mag_ammo,
+				p.weapon_state.reserve_ammo
+			)
+	else:
+		var local_p: HybridPlayer = get_local_player()
+		if local_p != null:
+			report_client_kinematics.rpc_id(
+				1,
+				local_p.global_position,
+				local_p.velocity,
+				local_p.rotation.y,
+				local_p.get_pitch(),
+				local_p.pack_motion_flags()
+			)
+
+@rpc("any_peer", "call_remote", "unreliable_ordered")
+func report_client_kinematics(
+	pos: Vector3,
+	vel: Vector3,
+	yaw: float,
+	pitch: float,
+	flags: int
+) -> void:
+	if not multiplayer.is_server():
+		return
+	var sender: int = multiplayer.get_remote_sender_id()
+	var p: HybridPlayer = get_player(sender)
+	if p == null or sender == 1:
+		return
+	# Plausibility clamp on movement step
+	if pos.distance_to(p.global_position) <= 12.0:
+		p.apply_remote_snapshot(pos, vel, yaw, pitch, flags)
+
+@rpc("authority", "call_remote", "unreliable_ordered")
+func broadcast_match_clock(remaining_sec: float) -> void:
+	if arena_root != null and not multiplayer.is_server() and "_remaining_sec" in arena_root:
+		arena_root.set("_remaining_sec", remaining_sec)
+
+@rpc("authority", "call_remote", "unreliable_ordered")
+func broadcast_actor_state(
+	peer_id: int,
+	pos: Vector3,
+	vel: Vector3,
+	yaw: float,
+	pitch: float,
+	flags: int,
+	shield: float,
+	health: float,
+	mag: int,
+	reserve: int
+) -> void:
+	var p: HybridPlayer = get_player(peer_id)
+	if p == null:
+		return
+	var my_id: int = multiplayer.get_unique_id()
+	if peer_id == my_id:
+		p.vitals.sync_authoritative(shield, health)
+		p.weapon_state.sync_authoritative(mag, reserve, p.weapon_state.is_reloading)
+	else:
+		p.apply_remote_snapshot(pos, vel, yaw, pitch, flags)
+		p.vitals.sync_authoritative(shield, health)
+
+@rpc("authority", "call_remote", "reliable")
+func spawn_peer_actor(peer_id: int, spawn_pos: Vector3) -> void:
+	var is_local: bool = (peer_id == multiplayer.get_unique_id())
+	var p: HybridPlayer = _spawn_or_get_player(peer_id, is_local, spawn_pos)
+	if is_local:
+		local_player_spawned.emit(p)
+
+@rpc("authority", "call_remote", "reliable")
+func despawn_peer_actor(peer_id: int) -> void:
+	if players.has(peer_id):
+		var p := players[peer_id] as HybridPlayer
+		players.erase(peer_id)
+		if is_instance_valid(p):
+			p.queue_free()
+
+func _is_plausible_aim(combatant: HybridPlayer, aim_origin: Vector3, aim_direction: Vector3) -> bool:
+	if aim_direction.length_squared() < 0.25 or aim_direction.length_squared() > 1.75:
+		return false
+	var head_center: Vector3 = combatant.global_position + Vector3(0.0, 1.5, 0.0)
+	return aim_origin.distance_to(head_center) <= 4.5
+
+func _spawn_or_get_player(
+	peer_id: int,
+	is_local: bool,
+	override_pos: Vector3 = Vector3.INF
+) -> HybridPlayer:
+	if players.has(peer_id) and is_instance_valid(players[peer_id]):
+		return players[peer_id] as HybridPlayer
+
+	var p: HybridPlayer = _player_script.new() as HybridPlayer
+	p.name = "Player_%d" % peer_id
+	p.peer_id = peer_id
+	p.is_local_player = is_local
+	p.session_manager = self
+	p.noise_bus = noise_bus
+	p.chunk_store = chunk_store
+	p.chunk_renderer = chunk_renderer
+	p.physics_manager = physics_manager
+
+	var idx: int = absi(peer_id) % SPAWN_POINTS.size()
+	var spawn_pos: Vector3 = SPAWN_POINTS[0] if peer_id == 1 else SPAWN_POINTS[maxi(1, idx)]
+	if override_pos != Vector3.INF:
+		spawn_pos = override_pos
+
+	p.position = spawn_pos
+	arena_root.add_child(p)
+	players[peer_id] = p
+
+	if is_local:
+		local_player_spawned.emit(p)
+	return p
+
+func _teardown_existing_session() -> void:
+	if multiplayer.has_multiplayer_peer():
+		multiplayer.multiplayer_peer.close()
+		multiplayer.multiplayer_peer = null
+	for pid: int in players.keys():
+		var p := players[pid] as HybridPlayer
+		if is_instance_valid(p):
+			p.queue_free()
+	players.clear()
+
+func _on_peer_connected(id: int) -> void:
+	if not multiplayer.is_server():
+		return
+	var new_pos: Vector3 = SPAWN_POINTS[1]
+	_spawn_or_get_player(id, false, new_pos)
+	# Send all existing players (including host + new client) to the newly connected client
+	for existing_id: int in players:
+		var ep := players[existing_id] as HybridPlayer
+		if ep != null:
+			spawn_peer_actor.rpc_id(id, existing_id, ep.global_position)
+	# Notify any other connected peers
+	for other_id: int in multiplayer.get_peers():
+		if other_id != id:
+			spawn_peer_actor.rpc_id(other_id, id, new_pos)
+	session_status_changed.emit("HOSTING (%d/2 ONLINE)" % players.size())
+
+func _on_peer_disconnected(id: int) -> void:
+	if players.has(id):
+		var p := players[id] as HybridPlayer
+		players.erase(id)
+		if is_instance_valid(p):
+			p.queue_free()
+	if multiplayer.is_server():
+		despawn_peer_actor.rpc(id)
+		session_status_changed.emit("HOSTING (%d/2 ONLINE)" % players.size())
+
+func _on_connected_to_server() -> void:
+	session_status_changed.emit("CONNECTED (PEER %d)" % multiplayer.get_unique_id())
+
+func _on_connection_failed() -> void:
+	_teardown_existing_session()
+	_spawn_or_get_player(1, true)
+	session_status_changed.emit("CONNECT FAILED -> SOLO")
+
+func _on_server_disconnected() -> void:
+	_teardown_existing_session()
+	_spawn_or_get_player(1, true)
+	session_status_changed.emit("HOST LEFT -> SOLO")
+
+func _is_authoritative() -> bool:
+	if not multiplayer.has_multiplayer_peer():
+		return true
+	return multiplayer.is_server()
+
+func _has_remote_peers() -> bool:
+	return multiplayer.has_multiplayer_peer() and multiplayer.get_peers().size() > 0
