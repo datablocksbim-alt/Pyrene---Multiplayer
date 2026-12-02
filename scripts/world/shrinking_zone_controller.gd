@@ -15,12 +15,12 @@ signal ufo_arrived_overhead()
 signal zone_shrink_started()
 signal player_damaged_outside_zone(peer_id: int, damage_applied: float)
 
-@export var match_duration_sec: float = 1800.0 # 30 minutes total match limit
-@export var ufo_arrival_elapsed_sec: float = 1200.0 # Colossal UFO arrives at 20:00 in-game
-@export var shrink_start_elapsed_sec: float = 1200.0 # UFO arrival at 20:00 initiates perimeter harvest shrink
-@export var initial_radius: float = 28.5 # Map-wide diameter (~57m)
-@export var final_radius: float = 3.5
-@export var ufo_hover_height: float = 27.5
+@export var match_duration_sec: float = 1200.0 # 20 minutes total match limit
+@export var ufo_arrival_elapsed_sec: float = 1020.0 # Colossal UFO shrink starts at 17:00 in-game
+@export var shrink_start_elapsed_sec: float = 1020.0 # UFO shrink at 17:00 initiates perimeter harvest shrink
+@export var initial_radius: float = 60.0 # Map-wide diameter (~120m covering both Zone 1 & Zone 2!)
+@export var final_radius: float = 4.5
+@export var ufo_hover_height: float = 32.0
 @export var outside_gravity_multiplier: float = 0.22 # Low gravity outside safe perimeter!
 @export var base_damage_per_sec: float = 7.5
 @export var max_damage_per_sec: float = 16.0
@@ -30,7 +30,7 @@ var arena_root: Node3D = null
 var chunk_store: VoxelChunkStore = null
 var physics_manager: VoxelPhysicsManager = null
 
-var current_radius: float = 28.5
+var current_radius: float = 60.0
 var elapsed_match_sec: float = 0.0
 var ufo_active: bool = false
 var is_shrinking: bool = false
@@ -109,7 +109,7 @@ func _build_colossal_ufo() -> void:
 	_ufo_root = Node3D.new()
 	_ufo_root.name = "ColossalMothershipUFO"
 	_ufo_root.position = Vector3(0.0, 92.0, 0.0)
-	_ufo_root.visible = false
+	_ufo_root.visible = true
 	add_child(_ufo_root)
 
 	var hull_mat := StandardMaterial3D.new()
@@ -120,13 +120,13 @@ func _build_colossal_ufo() -> void:
 	hull_mat.emission = Color(0.05, 0.16, 0.24)
 	hull_mat.emission_energy_multiplier = 0.65
 
-	# 1. Map-wide 57m Saucer Lower Disc (radius = 28.5m)
+	# 1. Map-wide 120m Saucer Lower Disc (radius = initial_radius)
 	var lower_disc := MeshInstance3D.new()
 	var l_cyl := CylinderMesh.new()
-	l_cyl.top_radius = 28.5
-	l_cyl.bottom_radius = 12.0
-	l_cyl.height = 3.6
-	l_cyl.radial_segments = 48
+	l_cyl.top_radius = initial_radius
+	l_cyl.bottom_radius = initial_radius * 0.42
+	l_cyl.height = 4.6
+	l_cyl.radial_segments = 64
 	l_cyl.material = hull_mat
 	lower_disc.mesh = l_cyl
 	lower_disc.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
@@ -384,18 +384,17 @@ func _harvest_voxels_outside_perimeter(delta: float) -> void:
 						break
 
 	# 2. Wake settled rubble outside the perimeter so it floats up too!
-	for s_idx in range(physics_manager.settled_debris.size() - 1, -1, -1):
-		var sb: VoxelDebrisBody = physics_manager.settled_debris[s_idx]
+	for sb: VoxelDebrisBody in physics_manager.settled_debris.keys():
 		if sb != null and is_instance_valid(sb) and is_outside_safe_zone(sb.global_position):
-			physics_manager.settled_debris.remove_at(s_idx)
-			physics_manager.active_debris.append(sb)
+			physics_manager.settled_debris.erase(sb)
+			physics_manager.active_debris[sb] = true
 			sb.gravity_scale = 0.08
 			sb.reactivate(Vector3(0.0, 4.2, 0.0))
 
 	# 3. Pull active dynamic voxel debris outside the perimeter (or already lifted > 3.2m) skyward into the UFO maw!
-	for a_idx in range(physics_manager.active_debris.size() - 1, -1, -1):
-		var ab: VoxelDebrisBody = physics_manager.active_debris[a_idx]
+	for ab: VoxelDebrisBody in physics_manager.active_debris.keys():
 		if ab == null or not is_instance_valid(ab):
+			physics_manager.active_debris.erase(ab)
 			continue
 		var in_beam: bool = is_outside_safe_zone(ab.global_position) or ab.global_position.y > 3.4
 		if in_beam:
@@ -409,7 +408,7 @@ func _harvest_voxels_outside_perimeter(delta: float) -> void:
 			ab.angular_velocity = Vector3(2.4, 4.2, 1.8)
 			if ab.global_position.y >= ufo_hover_height - 2.5:
 				ab.gravity_scale = 1.0
-				physics_manager.active_debris.remove_at(a_idx)
+				physics_manager.active_debris.erase(ab)
 				physics_manager._recycle_debris_body(ab)
 				harvested_voxel_count += 1
 		else:
@@ -450,8 +449,10 @@ func _harvest_enemies_outside_perimeter(host_node: Node, delta: float) -> void:
 func _update_visual_scale() -> void:
 	var r: float = maxf(0.5, current_radius)
 	if _wall_mesh != null:
+		_wall_mesh.visible = ufo_active
 		_wall_mesh.scale = Vector3(r, 1.0, r)
 	if _ground_ring != null:
+		_ground_ring.visible = ufo_active
 		_ground_ring.scale = Vector3(r, 1.0, r)
 	if _wall_mat != null:
 		_wall_mat.set_shader_parameter("active_boost", 1.35 if ufo_active else 0.32)
