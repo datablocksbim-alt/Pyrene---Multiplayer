@@ -51,15 +51,3 @@ extends Resource
 @export var boss_damage_points_per_chunk: int = 0
 @export var boss_damage_cap_per_player: int = 0
 @export var smoke_escape_bonus: int = 0
-
-@export_group("Legacy Cashout (Removed in Step 4)")
-@export var relocation_interval_sec: float = 300.0
-@export var goal_relocation_times_sec: PackedFloat32Array = PackedFloat32Array([300.0, 600.0, 900.0])
-@export var relocation_warning_sec: float = 30.0
-@export var egg_respawn_delay_sec: float = 10.0
-@export var cashout_duration_sec: float = 60.0
-@export var double_jeopardy_timer_sec: float = 30.0
-@export var deliverer_share: float = 0.20
-@export var holder_share: float = 0.80
-@export var cashout_noise_radius: float = 38.0
-@export var cashout_noise_interval_sec: float = 5.0
