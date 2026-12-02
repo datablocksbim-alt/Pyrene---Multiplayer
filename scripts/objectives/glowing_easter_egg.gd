@@ -10,12 +10,26 @@ signal picked_up(carrier_peer: int)
 signal dropped(world_pos: Vector3)
 signal secured_at_extraction()
 
+enum EggTier {
+	WHITE = 0,
+	BLUE = 1,
+	GOLD = 2,
+}
+
 @export var pickup_radius: float = 2.45
 @export var heavy_walk_speed: float = 3.10
+@export var egg_id: int = 0
+@export var hidden_mode: bool = true
+@export var egg_tier: int = EggTier.WHITE
+@export var tuning: GoalTuning = preload("res://data/goal_tuning.tres")
 
 var carrier: HybridPlayer = null
 var is_extracted: bool = false
 var home_spawn_position: Vector3 = Vector3.ZERO
+var current_heat_value: float = 100.0
+var loose_timer: float = 0.0
+var _is_loose_on_ground: bool = false
+var _respawn_cooldown: float = 0.0
 
 var _egg_pivot: Node3D
 var _egg_mesh: MeshInstance3D
@@ -71,9 +85,25 @@ void fragment() {
 func _ready() -> void:
 	preload_resources()
 	add_to_group(&"easter_egg")
+	if tuning == null:
+		tuning = load("res://data/goal_tuning.tres") as GoalTuning
+	if tuning != null:
+		set_egg_tier(egg_tier)
 	if home_spawn_position == Vector3.ZERO:
 		home_spawn_position = position
 	_build_visuals()
+	_refresh_visual_state()
+
+func set_egg_tier(new_tier: int) -> void:
+	egg_tier = clampi(new_tier, EggTier.WHITE, EggTier.GOLD)
+	if tuning != null:
+		match egg_tier:
+			EggTier.WHITE:
+				current_heat_value = float(tuning.egg_value_white)
+			EggTier.BLUE:
+				current_heat_value = float(tuning.egg_value_blue)
+			EggTier.GOLD:
+				current_heat_value = float(tuning.egg_value_gold)
 	_refresh_visual_state()
 
 func _build_visuals() -> void:
@@ -152,13 +182,17 @@ func attach_to_carrier(player: HybridPlayer) -> bool:
 	if player == null or not is_instance_valid(player) or is_extracted:
 		return false
 	carrier = player
+	_is_loose_on_ground = false
+	loose_timer = 0.0
 	_refresh_visual_state()
-	ImpactEffect.play_procedural_3d(self, &"reload", -3.0)
+	ImpactEffect.play_procedural_3d(self, &"pickup", -3.0)
 	picked_up.emit(player.peer_id)
 	return true
 
 func drop_to_ground(drop_world_pos: Vector3) -> void:
 	carrier = null
+	_is_loose_on_ground = true
+	loose_timer = 0.0
 	var resolved_pos: Vector3 = drop_world_pos
 	if is_inside_tree() and get_world_3d() != null:
 		var space: PhysicsDirectSpaceState3D = get_world_3d().direct_space_state
@@ -177,29 +211,57 @@ func drop_to_ground(drop_world_pos: Vector3) -> void:
 	ImpactEffect.play_procedural_3d(self, &"stone", -4.0)
 	dropped.emit(resolved_pos)
 
-func mark_extracted() -> void:
+func mark_extracted(respawn_delay_sec: float = -1.0) -> void:
 	if carrier != null and is_instance_valid(carrier):
 		carrier.clear_carried_egg_reference()
 	carrier = null
+	_is_loose_on_ground = false
+	loose_timer = 0.0
 	is_extracted = true
 	visible = false
+	if respawn_delay_sec >= 0.0:
+		_respawn_cooldown = respawn_delay_sec
+	elif tuning != null:
+		_respawn_cooldown = tuning.egg_respawn_delay_sec
 	secured_at_extraction.emit()
 
 func reset_to_shrine() -> void:
 	if carrier != null and is_instance_valid(carrier):
 		carrier.clear_carried_egg_reference()
 	carrier = null
+	_is_loose_on_ground = false
+	loose_timer = 0.0
+	_respawn_cooldown = 0.0
 	is_extracted = false
+	if tuning != null:
+		current_heat_value = tuning.egg_heat_start
 	visible = true
 	position = home_spawn_position
 	rotation = Vector3.ZERO
 	_refresh_visual_state()
 
 func _process(delta: float) -> void:
+	var is_auth: bool = (not multiplayer.has_multiplayer_peer() or multiplayer.is_server())
 	if is_extracted:
+		if is_auth and _respawn_cooldown > 0.0:
+			_respawn_cooldown -= delta
+			if _respawn_cooldown <= 0.0:
+				reset_to_shrine()
 		return
-	_hover_time += delta * 2.6
+	var pulse_spd: float = 2.6
+	if tuning != null:
+		match egg_tier:
+			EggTier.WHITE:
+				pulse_spd = tuning.egg_pulse_speed_white
+			EggTier.BLUE:
+				pulse_spd = tuning.egg_pulse_speed_blue
+			EggTier.GOLD:
+				pulse_spd = tuning.egg_pulse_speed_gold
+	_hover_time += delta * pulse_spd
 	if carrier != null and is_instance_valid(carrier):
+		if is_auth and tuning != null and tuning.egg_heat_growth_sec > 0.0:
+			var rate: float = (tuning.egg_heat_cap - tuning.egg_heat_start) / tuning.egg_heat_growth_sec
+			current_heat_value = minf(tuning.egg_heat_cap, current_heat_value + rate * delta)
 		# Hold heavy glowing egg directly inside the Raider's two-handed Walk_Carry cradle
 		global_position = carrier.get_carry_cradle_global_position()
 		rotation.y = carrier.rotation.y
@@ -207,17 +269,40 @@ func _process(delta: float) -> void:
 			_egg_pivot.position = Vector3.ZERO
 			_egg_pivot.rotation = Vector3(0.12, _hover_time * 0.45, 0.0)
 	else:
+		if is_auth and _is_loose_on_ground and tuning != null:
+			loose_timer += delta
+			if loose_timer >= tuning.loose_egg_lifetime_sec:
+				reset_to_shrine()
+				return
 		if _egg_pivot != null:
 			_egg_pivot.position = Vector3(0.0, 0.50 + 0.07 * sin(_hover_time), 0.0)
 			_egg_pivot.rotation = Vector3(0.0, _hover_time * 0.85, 0.08 * sin(_hover_time * 0.7))
+		if _label != null and hidden_mode and is_inside_tree():
+			# Keep hidden Easter Eggs concealed from across the map — reveal floating label only when an explorer gets close!
+			var near_explorer: bool = false
+			var parent_n: Node = get_parent()
+			if parent_n != null:
+				for ch in parent_n.get_children():
+					if ch is HybridPlayer and (ch as HybridPlayer).global_position.distance_to(global_position) <= 4.5:
+						near_explorer = true
+						break
+			_label.visible = near_explorer
 
 func _refresh_visual_state() -> void:
 	var on_ground: bool = (carrier == null)
 	if _pedestal_ring != null:
 		_pedestal_ring.visible = on_ground
 	if _label != null:
-		_label.visible = on_ground
-		_label.text = "GLOWING EASTER EGG [HEAVY]\n[E] CARRY TO EXTRACTION"
+		_label.visible = on_ground and (not hidden_mode)
+		var tier_name: String = "GOLD" if egg_tier == EggTier.GOLD else ("BLUE" if egg_tier == EggTier.BLUE else "WHITE")
+		_label.text = "%s EGG (%d PTS) [HEAVY]\n[E] CARRY TO TERMINAL" % [tier_name, int(round(current_heat_value))]
 	if _egg_light != null:
-		_egg_light.light_energy = 2.6 if on_ground else 1.45
-		_egg_light.omni_range = 6.5 if on_ground else 3.8
+		match egg_tier:
+			EggTier.GOLD:
+				_egg_light.light_color = Color(1.0, 0.82, 0.22)
+			EggTier.BLUE:
+				_egg_light.light_color = Color(0.24, 0.72, 1.0)
+			_:
+				_egg_light.light_color = Color(0.92, 0.96, 1.0)
+		_egg_light.light_energy = 2.2 if on_ground else 1.45
+		_egg_light.omni_range = 4.6 if on_ground else 3.6
