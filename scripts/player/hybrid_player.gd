@@ -20,6 +20,7 @@ const THIRD_PERSON_HEAD_HEIGHT: float = 1.52
 const THIRD_PERSON_CROUCH_HEIGHT: float = 1.06
 const FIRST_PERSON_HEAD_HEIGHT: float = 1.62
 const FIRST_PERSON_CROUCH_HEIGHT: float = 1.08
+const MAX_STEP_HEIGHT: float = 0.45
 
 const FLAG_CROUCH: int = 1 << 0
 const FLAG_SPRINT: int = 1 << 1
@@ -28,6 +29,7 @@ const FLAG_RIGHT_SHOULDER: int = 1 << 3
 const FLAG_AIRBORNE: int = 1 << 4
 const FLAG_RELOADING: int = 1 << 5
 const FLAG_CARRYING_HEAVY: int = 1 << 6
+const FLAG_CAPTURING_GOAL: int = 1 << 7
 
 @export_group("Movement Timing")
 @export var slow_walk_speed: float = 2.4
@@ -87,6 +89,9 @@ var _smoke_regen_accum: float = 0.0
 var _dodge_timer: float = 0.0
 var _dodge_cooldown: float = 0.0
 var _dodge_vel: Vector3 = Vector3.ZERO
+var _mantle_timer: float = 0.0
+var _mantle_vel: Vector3 = Vector3.ZERO
+var _step_visual_offset_y: float = 0.0
 var _breach_progress: float = 0.0
 var _step_noise_accum: float = 0.0
 
@@ -134,9 +139,11 @@ var _last_hud_key: String = ""
 var _last_prompt: String = ""
 var _nearby_pickup: Area3D = null
 var _nearby_breach_door: Node3D = null
+var _nearby_swing_door: Node3D = null
 var _nearby_egg: GlowingEasterEgg = null
 var _nearby_extraction_zone: ExtractionZoneController = null
 var carried_egg: GlowingEasterEgg = null
+var is_holding_interact: bool = false
 
 var _remote_target_pos: Vector3 = Vector3.ZERO
 var _remote_target_vel: Vector3 = Vector3.ZERO
@@ -203,6 +210,8 @@ func _ready() -> void:
 	ensure_input_actions()
 	collision_layer = 1
 	collision_mask = 7
+	floor_snap_length = 0.30
+	floor_constant_speed = true
 	_aim_yaw = rotation.y
 	_remote_target_pos = global_position
 	_remote_target_yaw = rotation.y
@@ -600,27 +609,35 @@ func _try_combat_dodge() -> void:
 		_dodge_vel = (aim_b * Vector3(in_vec.x, 0.0, in_vec.y).normalized()) * 10.2
 		_play_clip(&"Dodge_back" if in_vec.y > 0.0 else &"Rifle_Run", 1.25, true)
 
-func _try_ledge_mantle() -> bool:
-	# Check if waist/chest-high cover is right in front with open space above (070920.mp4 00:46-00:48)
+func _can_ledge_mantle() -> bool:
 	var space: PhysicsDirectSpaceState3D = get_world_3d().direct_space_state
 	if space == null:
 		return false
 	var fwd: Vector3 = -(Basis(Vector3.UP, _aim_yaw).z).normalized()
-	var chest_from: Vector3 = global_position + Vector3(0.0, 0.85, 0.0)
-	var chest_to: Vector3 = chest_from + fwd * 0.95
-	var head_from: Vector3 = global_position + Vector3(0.0, 2.05, 0.0)
-	var head_to: Vector3 = head_from + fwd * 1.05
+	var low_from: Vector3 = global_position + Vector3(0.0, 0.75, 0.0)
+	var low_to: Vector3 = low_from + fwd * 1.05
+	var mid_from: Vector3 = global_position + Vector3(0.0, 1.55, 0.0)
+	var mid_to: Vector3 = mid_from + fwd * 1.15
+	var high_from: Vector3 = global_position + Vector3(0.0, 2.05, 0.0)
+	var high_to: Vector3 = high_from + fwd * 1.05
 
-	var q_low := PhysicsRayQueryParameters3D.create(chest_from, chest_to, 6, [get_rid()])
-	var q_high := PhysicsRayQueryParameters3D.create(head_from, head_to, 6, [get_rid()])
-	var hit_low: Dictionary = space.intersect_ray(q_low)
-	var hit_high: Dictionary = space.intersect_ray(q_high)
-	if not hit_low.is_empty() and hit_high.is_empty():
-		velocity.y = jump_velocity * 1.16
-		velocity.x = fwd.x * 4.2
-		velocity.z = fwd.z * 4.2
-		return true
-	return false
+	var hit_low: Dictionary = space.intersect_ray(PhysicsRayQueryParameters3D.create(low_from, low_to, 6, [get_rid()]))
+	if hit_low.is_empty():
+		return false
+	var hit_mid: Dictionary = space.intersect_ray(PhysicsRayQueryParameters3D.create(mid_from, mid_to, 6, [get_rid()]))
+	var hit_high: Dictionary = space.intersect_ray(PhysicsRayQueryParameters3D.create(high_from, high_to, 6, [get_rid()]))
+	# Allow climbing over a small wall (high clear) OR through a window opening (mid clear)
+	return hit_high.is_empty() or hit_mid.is_empty()
+
+func _try_ledge_mantle() -> bool:
+	if not _can_ledge_mantle():
+		return false
+	var fwd: Vector3 = -(Basis(Vector3.UP, _aim_yaw).z).normalized()
+	velocity.y = jump_velocity * 1.25
+	_mantle_vel = fwd * 4.8
+	_mantle_timer = 0.28
+	_play_upper_action(&"Jump_Start", 0.30, 1.35)
+	return true
 
 func _physics_process(delta: float) -> void:
 	if not is_local_player:
@@ -632,6 +649,8 @@ func _physics_process(delta: float) -> void:
 		_throw_cooldown = maxf(0.0, _throw_cooldown - delta)
 	if _dodge_cooldown > 0.0:
 		_dodge_cooldown = maxf(0.0, _dodge_cooldown - delta)
+	if _mantle_timer > 0.0:
+		_mantle_timer = maxf(0.0, _mantle_timer - delta)
 	if _flinch_anim_cooldown > 0.0:
 		_flinch_anim_cooldown = maxf(0.0, _flinch_anim_cooldown - delta)
 	if _flinch_pitch_kick > 0.0:
@@ -720,12 +739,22 @@ func _physics_process(delta: float) -> void:
 	if _dodge_timer > 0.0:
 		velocity.x = _dodge_vel.x
 		velocity.z = _dodge_vel.z
+	elif _mantle_timer > 0.0:
+		velocity.x = _mantle_vel.x
+		velocity.z = _mantle_vel.z
 	else:
 		_apply_movement_timing(wish_dir, target_speed, delta)
+	if is_on_floor() and wish_dir.length_squared() > 0.01 and velocity.y <= 0.1:
+		_try_step_up(delta)
 	move_and_slide()
+	if _visual_root != null:
+		_step_visual_offset_y = lerpf(_step_visual_offset_y, 0.0, 1.0 - exp(-18.0 * delta))
+		if absf(_step_visual_offset_y) < 0.002:
+			_step_visual_offset_y = 0.0
+		_visual_root.position.y = _step_visual_offset_y
 
-	var want_cap_h: float = 1.15 if _is_crouching else 1.80
-	_capsule.height = move_toward(_capsule.height, want_cap_h, delta * 5.5)
+	var want_cap_h: float = 1.05 if (_is_crouching or _mantle_timer > 0.0) else 1.80
+	_capsule.height = move_toward(_capsule.height, want_cap_h, delta * 12.0 if _mantle_timer > 0.0 else delta * 5.5)
 	_col_shape.position.y = _capsule.height * 0.5
 
 	# Automatic vs semi-auto trigger handling
@@ -740,6 +769,7 @@ func _physics_process(delta: float) -> void:
 		elif weapon_state.mag_ammo == 0 and weapon_state.can_reload():
 			_try_start_reload()
 
+	is_holding_interact = allow_combat and Input.is_action_pressed(&"interact")
 	_update_footstep_noise(delta, is_moving)
 	_update_breach_interaction(delta, allow_combat)
 	_update_body_dynamics(input_vec, wish_dir, delta)
@@ -1093,20 +1123,35 @@ func drop_carried_egg() -> bool:
 	return true
 
 func _handle_interact_pressed() -> void:
-	if _nearby_extraction_zone != null and _nearby_extraction_zone.can_activate_terminal(self):
-		if session_manager != null and session_manager.has_method("submit_terminal_activate"):
-			session_manager.call("submit_terminal_activate", self, _nearby_extraction_zone)
-		else:
-			_nearby_extraction_zone.activate_terminal(peer_id)
-		return
+	if _nearby_extraction_zone != null:
+		if _nearby_extraction_zone.can_deliver_egg(self):
+			if session_manager != null and session_manager.has_method("submit_egg_deliver"):
+				session_manager.call("submit_egg_deliver", self, carried_egg, _nearby_extraction_zone)
+			else:
+				_nearby_extraction_zone.deliver_egg(self)
+			return
+		if _nearby_extraction_zone.can_activate_terminal(self):
+			if session_manager != null and session_manager.has_method("submit_terminal_activate"):
+				session_manager.call("submit_terminal_activate", self, _nearby_extraction_zone)
+			else:
+				_nearby_extraction_zone.activate_terminal(peer_id)
+			return
 	if _nearby_egg != null and not is_carrying_heavy_item():
 		try_pickup_easter_egg(_nearby_egg)
+		return
+	if _nearby_swing_door != null:
+		if _nearby_swing_door.get_parent().has_method("toggle_swing_door"):
+			_nearby_swing_door.get_parent().call("toggle_swing_door", _nearby_swing_door, peer_id)
 		return
 	if _nearby_pickup != null:
 		_try_interact_pickup()
 		return
 	if is_carrying_heavy_item() and _nearby_breach_door == null:
 		drop_carried_egg()
+		return
+	if not _is_crouching and _try_ledge_mantle():
+		if noise_bus != null:
+			noise_bus.emit_noise(global_position, NoiseEventBus.RADIUS_SPRINT_STEP, NoiseEventBus.TIER_MOVEMENT_LOUD, peer_id, &"mantle")
 
 func _scan_nearby_interactables() -> void:
 	_nearby_pickup = null
@@ -1127,6 +1172,14 @@ func _scan_nearby_interactables() -> void:
 				_nearby_breach_door = dn
 				break
 
+	_nearby_swing_door = null
+	for snode in get_tree().get_nodes_in_group(&"swing_door"):
+		if snode is Node3D and is_instance_valid(snode):
+			var sn := snode as Node3D
+			if sn.global_position.distance_to(global_position) <= 2.3:
+				_nearby_swing_door = sn
+				break
+
 	_nearby_egg = null
 	if not is_carrying_heavy_item():
 		for enode in get_tree().get_nodes_in_group(&"easter_egg"):
@@ -1140,17 +1193,25 @@ func _scan_nearby_interactables() -> void:
 	for tnode in get_tree().get_nodes_in_group(&"extraction_terminal"):
 		if tnode is Node3D and is_instance_valid(tnode):
 			var zone := tnode.get_meta(&"zone_controller", null) as ExtractionZoneController
-			if zone != null and zone.can_activate_terminal(self):
+			if zone != null and (zone.can_deliver_egg(self) or zone.can_activate_terminal(self) or (zone.state == ExtractionZoneController.State.COUNTDOWN_ACTIVE and zone.is_player_in_zone(self))):
 				_nearby_extraction_zone = zone
 				break
 
 	var prompt: String = ""
 	if _nearby_extraction_zone != null:
-		prompt = (
-			"[E] ACTIVATE EXTRACTION TERMINAL (30s)  |  [X] DROP EGG"
-			if is_carrying_heavy_item()
-			else "[E] ACTIVATE EXTRACTION TERMINAL (30s COUNTDOWN)"
-		)
+		if _nearby_extraction_zone.can_deliver_egg(self):
+			prompt = "[E] DELIVER EGG TO GOAL (CASHOUT)  |  [X] DROP EGG"
+		elif _nearby_extraction_zone.state == ExtractionZoneController.State.COUNTDOWN_ACTIVE:
+			var my_team: int = session_manager.get_team_id(peer_id) if (session_manager != null and session_manager.has_method("get_team_id")) else peer_id
+			if _nearby_extraction_zone.current_holder_team != my_team:
+				if _nearby_extraction_zone.capturing_team == my_team and _nearby_extraction_zone.capture_progress > 0.01:
+					prompt = "STEALING CASHOUT... %d%%" % int(round(_nearby_extraction_zone.capture_progress * 100.0))
+				else:
+					prompt = "HOLD [E] STEAL CASHOUT (5s UNCONTESTED)"
+			else:
+				prompt = "HOLDING CASHOUT (%04.1fs)" % _nearby_extraction_zone.countdown_remaining
+		else:
+			prompt = "[E] ACTIVATE GOAL TERMINAL"
 	elif _nearby_egg != null:
 		prompt = "[E] PICK UP GLOWING EASTER EGG (HEAVY — WALK ONLY)"
 	elif _nearby_breach_door != null:
@@ -1158,6 +1219,9 @@ func _scan_nearby_interactables() -> void:
 			prompt = "BREACHING BUNKER... %d%%" % int(round(_breach_progress * 100.0))
 		else:
 			prompt = "HOLD [E] BREACH BUNKER DOOR"
+	elif _nearby_swing_door != null:
+		var is_open_d: bool = bool(_nearby_swing_door.get_meta(&"is_open", false))
+		prompt = "[E] CLOSE HOUSE DOOR" if is_open_d else "[E] OPEN HOUSE DOOR"
 	elif _nearby_pickup != null:
 		prompt = "[E] SEARCH SUPPLY CRATE (FULL AMMO + GADGETS)"
 	elif _preparing_throw:
@@ -1165,6 +1229,8 @@ func _scan_nearby_interactables() -> void:
 		prompt = "RELEASE [G]/LMB THROW %s  |  [RMB] CANCEL" % g_lbl
 	elif is_carrying_heavy_item():
 		prompt = "CARRYING HEAVY EASTER EGG (WALK ONLY)  |  [X] DROP EGG"
+	elif not _is_crouching and _can_ledge_mantle():
+		prompt = "[E] CLIMB OVER"
 	if prompt != _last_prompt:
 		_last_prompt = prompt
 		context_prompt_changed.emit(prompt)
@@ -1237,6 +1303,8 @@ func pack_motion_flags() -> int:
 		flags |= FLAG_RELOADING
 	if is_carrying_heavy_item():
 		flags |= FLAG_CARRYING_HEAVY
+	if is_holding_interact:
+		flags |= FLAG_CAPTURING_GOAL
 	return flags
 
 func apply_remote_snapshot(
@@ -1251,6 +1319,7 @@ func apply_remote_snapshot(
 	_remote_target_yaw = yaw
 	_remote_target_pitch = pitch
 	_remote_flags = flags
+	is_holding_interact = (flags & FLAG_CAPTURING_GOAL) != 0
 
 func _resolve_local_gravity_multiplier() -> float:
 	var arena: Node = get_parent()
@@ -1280,16 +1349,60 @@ func _on_unshielded_flinch(_amount: float, _attacker: int) -> void:
 		var yaw_sign: float = -1.0 if (vitals.flinch_count % 2 == 0) else 1.0
 		camera_rig.add_camera_impulse(0.028, 0.016 * yaw_sign)
 
-func _on_vitals_depleted(_attacker: int) -> void:
+func _on_vitals_depleted(attacker: int) -> void:
 	if is_carrying_heavy_item():
+		if session_manager != null and session_manager.has_method("notify_carrier_killed"):
+			session_manager.call("notify_carrier_killed", peer_id, attacker, carried_egg.current_heat_value)
 		drop_carried_egg()
-	var timer := get_tree().create_timer(2.2)
+	var delay: float = 10.0
+	if session_manager != null and session_manager.has_method("get_respawn_delay_sec"):
+		delay = float(session_manager.call("get_respawn_delay_sec"))
+	if delay < 0.0:
+		# Respawns disabled from 17:00 (1020s): dead player spectates until 20:00
+		return
+	var timer := get_tree().create_timer(delay)
 	timer.timeout.connect(func() -> void:
 		if is_instance_valid(self):
-			global_position = Vector3(0.0 if peer_id == 1 else 2.6, 0.40, 2.2)
+			var spawn_pt: Vector3 = Vector3(0.0 if peer_id == 1 else 2.6, 0.40, 17.0)
+			if session_manager != null and session_manager.has_method("get_ring_spawn_position"):
+				spawn_pt = session_manager.call("get_ring_spawn_position", peer_id)
+			global_position = spawn_pt
 			velocity = Vector3.ZERO
 			refill_loadout()
+			if vitals != null:
+				vitals.invulnerable_timer = 3.0
 	)
+
+func _try_step_up(delta: float) -> void:
+	var horiz_vel := Vector3(velocity.x, 0.0, velocity.z)
+	var motion: Vector3 = horiz_vel * delta
+	if motion.length_squared() < 0.0001:
+		return
+	var wall_col := KinematicCollision3D.new()
+	if not test_move(global_transform, motion, wall_col):
+		return
+	# Only step up against vertical risers/debris (never gentle slopes, which move_and_slide handles natively)
+	if absf(wall_col.get_normal().y) >= 0.35:
+		return
+	var up_xform: Transform3D = global_transform
+	if test_move(up_xform, Vector3(0.0, MAX_STEP_HEIGHT, 0.0)):
+		return
+	up_xform.origin.y += MAX_STEP_HEIGHT
+	var horiz_probe: Vector3 = horiz_vel.normalized() * maxf(motion.length(), 0.14)
+	if test_move(up_xform, horiz_probe):
+		return
+	up_xform.origin += horiz_probe
+	var down_col := KinematicCollision3D.new()
+	if test_move(up_xform, Vector3(0.0, -MAX_STEP_HEIGHT, 0.0), down_col):
+		if down_col.get_normal().y >= 0.75:
+			var target_y: float = up_xform.origin.y + down_col.get_travel().y
+			var step_delta: float = target_y - global_position.y
+			if step_delta > 0.03 and step_delta <= MAX_STEP_HEIGHT:
+				global_position.y = target_y
+				velocity.y = maxf(velocity.y, 0.0)
+				_step_visual_offset_y = clampf(_step_visual_offset_y - step_delta, -MAX_STEP_HEIGHT, 0.0)
+				if _visual_root != null:
+					_visual_root.position.y = _step_visual_offset_y
 
 func _apply_movement_timing(wish_dir: Vector3, max_spd: float, delta: float) -> void:
 	var horiz_vel := Vector3(velocity.x, 0.0, velocity.z)
@@ -1442,4 +1555,4 @@ func _emit_hud_state(stance_label: String) -> void:
 
 func _toggle_view_mode() -> void:
 	_first_person = not _first_person
-	_visual_root.position = Vector3(0.0, 0.0, 0.14) if _first_person else Vector3.ZERO
+	_visual_root.position = Vector3(0.0, _step_visual_offset_y, 0.14) if _first_person else Vector3(0.0, _step_visual_offset_y, 0.0)

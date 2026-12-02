@@ -13,20 +13,27 @@ const PLAYTEST_HUD := preload("res://scripts/ui/playtest_hud.gd")
 const PAUSE_MENU := preload("res://scripts/ui/pause_menu.gd")
 const RADIAL_MENU := preload("res://scripts/ui/radial_menu.gd")
 
-const PLAYTEST_DURATION_SEC: float = 1800.0 # 30-minute match limit (PUBG perimeter shrinks at 25:00 in-game)
+const PLAYTEST_DURATION_SEC: float = 1200.0 # 20-minute continuous match (UFO & lock at 17:00)
 
 var chunk_store: VoxelChunkStore
 var chunk_renderer: VoxelChunkRenderer
 var physics_manager: VoxelPhysicsManager
 var voxel_adapter: VoxelImpactAdapter
+var terrain_system: DusthavenTerrainSystem
 var smoke_manager: SmokeManager
 var noise_bus: NoiseEventBus
 var swarm_manager: DroneSwarmManager
 var session_manager: MatchSessionManager
 var nav_region: NavigationRegion3D
 var easter_egg: GlowingEasterEgg
+var easter_eggs: Array[GlowingEasterEgg] = []
 var extraction_zone: ExtractionZoneController
+var goal_manager: GoalManager
 var shrinking_zone: ShrinkingZoneController
+var built_building_count: int = 0
+var built_zone_count: int = 0
+var _hidden_egg_spots: Array[Vector3] = []
+var _custom_goal_coords: Array[Vector3] = []
 static var _micro_normal_tex: ImageTexture = null
 
 var player: HybridPlayer
@@ -37,17 +44,23 @@ var radial_menu: RadialMenu
 var _range_dummies: Array[StaticBody3D] = []
 var _remaining_sec: float = PLAYTEST_DURATION_SEC
 var _auto_exit_on_timer: bool = false
+var _match_ended: bool = false
+var _capture_snaps_dir: String = ""
 
 func _ready() -> void:
 	HybridPlayer.ensure_input_actions()
 	_parse_slice_flags()
 	_setup_natural_lighting()
+	_setup_desert_terrain_3d()
 	_setup_voxel_engine()
 	_build_compact_arena()
 	_build_semi_realistic_props()
-	_spawn_supply_crate("SupplyCrate_Main", Vector3(2.8, 0.25, 1.2))
-	_spawn_supply_crate("SupplyCrate_Cover", Vector3(-5.0, 0.25, -0.8))
-	_spawn_breachable_bunker_door(Vector3(0.0, 0.25, 3.5))
+	_load_custom_props()
+	var gy: float = terrain_system.get_ground_height(Vector3.ZERO) if terrain_system != null else 0.25
+	_spawn_supply_crate("SupplyCrate_Main", Vector3(3.2, gy, 2.4))
+	_spawn_supply_crate("SupplyCrate_Cover", Vector3(-4.6, gy, -1.2))
+	_spawn_supply_crate("SupplyCrate_Zone1_Market", Vector3(-28.0, gy, 4.5))
+	_spawn_supply_crate("SupplyCrate_Zone2_Helipad", Vector3(22.0, gy, -14.0))
 	_spawn_range_dummies()
 	_spawn_tactical_sentry_encounter()
 	_setup_easter_egg_and_extraction_objective()
@@ -56,40 +69,57 @@ func _ready() -> void:
 	_setup_ui_layers()
 	session_manager.bootstrap_from_cmdline()
 	swarm_manager.spawn_initial_squad()
+	if not _capture_snaps_dir.is_empty():
+		_run_snapshot_capture_sequence(_capture_snaps_dir)
 
 func _parse_slice_flags() -> void:
-	for arg in OS.get_cmdline_args():
+	var all_args: PackedStringArray = OS.get_cmdline_args()
+	for u_arg in OS.get_cmdline_user_args():
+		all_args.append(u_arg)
+	for arg in all_args:
 		if arg == "--five-min-test":
 			_auto_exit_on_timer = true
+		elif arg.begins_with("--capture-snaps="):
+			_capture_snaps_dir = arg.trim_prefix("--capture-snaps=").strip_edges()
+
+func _setup_desert_terrain_3d() -> void:
+	terrain_system = DusthavenTerrainSystem.new()
+	terrain_system.name = "DusthavenTerrainSystem"
+	add_child(terrain_system)
+	terrain_system.setup_desert_terrain()
 
 func _setup_natural_lighting() -> void:
 	var sun := DirectionalLight3D.new()
 	sun.name = "SunLight"
-	sun.rotation_degrees = Vector3(-37.0, 38.0, 0.0)
-	sun.light_color = Color(1.0, 0.94, 0.86)
-	sun.light_energy = 2.05
+	sun.rotation_degrees = Vector3(-39.0, 36.0, 0.0)
+	sun.light_color = Color(1.0, 0.93, 0.82)
+	sun.light_energy = 2.15
 	sun.light_angular_distance = 0.54
 	sun.shadow_enabled = true
 	sun.shadow_bias = 0.03
 	sun.shadow_normal_bias = 1.4
-	sun.directional_shadow_max_distance = 120.0
+	sun.directional_shadow_max_distance = 270.0
 	add_child(sun)
 
-	# Soft atmospheric sky-bounce fill light (zero shadow cost, natural cool shadow fill)
+	# Warm desert sand bounce + sky fill light (LIGHT_ONLY so it never overrides PhysicalSkyMaterial sun!)
 	var sky_fill := DirectionalLight3D.new()
 	sky_fill.name = "SkyBounceFill"
-	sky_fill.rotation_degrees = Vector3(45.0, -142.0, 0.0)
-	sky_fill.light_color = Color(0.56, 0.74, 0.96)
-	sky_fill.light_energy = 0.28
+	sky_fill.rotation_degrees = Vector3(42.0, -144.0, 0.0)
+	sky_fill.light_color = Color(0.90, 0.84, 0.74)
+	sky_fill.light_energy = 0.36
 	sky_fill.shadow_enabled = false
+	sky_fill.sky_mode = DirectionalLight3D.SKY_MODE_LIGHT_ONLY
 	add_child(sky_fill)
 
-	var sky_mat := PhysicalSkyMaterial.new()
-	sky_mat.rayleigh_coefficient = 2.2
-	sky_mat.mie_coefficient = 0.006
-	sky_mat.mie_eccentricity = 0.82
-	sky_mat.turbidity = 3.2
-	sky_mat.sun_disk_scale = 1.15
+	var sky_mat := ProceduralSkyMaterial.new()
+	sky_mat.sky_top_color = Color(0.30, 0.56, 0.86)
+	sky_mat.sky_horizon_color = Color(0.82, 0.86, 0.88)
+	sky_mat.sky_curve = 0.11
+	sky_mat.ground_bottom_color = Color(0.76, 0.64, 0.46)
+	sky_mat.ground_horizon_color = Color(0.84, 0.80, 0.72)
+	sky_mat.sun_angle_max = 28.0
+	sky_mat.sun_curve = 0.12
+	sky_mat.sky_energy_multiplier = 1.08
 	var sky := Sky.new()
 	sky.sky_material = sky_mat
 
@@ -100,10 +130,10 @@ func _setup_natural_lighting() -> void:
 	env.ambient_light_sky_contribution = 0.88
 	env.reflected_light_source = Environment.REFLECTION_SOURCE_SKY
 	env.tonemap_mode = Environment.TONE_MAPPER_ACES
-	env.tonemap_exposure = 1.05
+	env.tonemap_exposure = 1.02
 	env.tonemap_white = 6.0
 
-	# Hyper-realistic Forward+ SSR + SSAO + Lightweight Froxel Volumetric Fog + Softlight HDR Bloom
+	# Hyper-realistic Forward+ SSR + SSAO + Sunlit Desert Atmospheric Dust Fog + Softlight HDR Bloom
 	env.ssr_enabled = true
 	env.ssr_max_steps = 32
 	env.ssr_fade_in = 0.15
@@ -114,12 +144,18 @@ func _setup_natural_lighting() -> void:
 	env.ssao_intensity = 1.65
 	env.ssao_light_affect = 0.22
 
+	# Light dust fog: soft golden-ochre haze catching sunlight, gentle ground falloff preserving mesa silhouettes
+	var fx: FxTuning = FxTuning.get_active()
 	env.volumetric_fog_enabled = true
-	env.volumetric_fog_density = 0.0085
-	env.volumetric_fog_albedo = Color(0.78, 0.86, 0.96)
-	env.volumetric_fog_anisotropy = 0.62
-	env.volumetric_fog_length = 64.0
-	env.volumetric_fog_ambient_inject = 0.35
+	env.volumetric_fog_density = fx.fog_density
+	env.volumetric_fog_albedo = fx.fog_color
+	env.volumetric_fog_emission = Color(0.12, 0.09, 0.05)
+	env.volumetric_fog_emission_energy = 0.25
+	env.volumetric_fog_anisotropy = fx.fog_anisotropy
+	env.volumetric_fog_length = fx.fog_length
+	env.volumetric_fog_ambient_inject = 0.42
+	env.volumetric_fog_temporal_reprojection_enabled = true
+	env.volumetric_fog_temporal_reprojection_amount = 0.90
 
 	env.sdfgi_enabled = false
 	env.glow_enabled = true
@@ -138,6 +174,8 @@ func _setup_natural_lighting() -> void:
 	world_env.environment = env
 	add_child(world_env)
 
+	_setup_desert_dust_wind_system()
+
 	# Pre-warm static combat FX, drone, monster & Easter Egg shaders/meshes at startup
 	_get_micro_detail_normal_map()
 	SmokeCloud.get_realistic_smoke_texture()
@@ -148,6 +186,219 @@ func _setup_natural_lighting() -> void:
 	GlowingEasterEgg.preload_resources()
 	ShrinkingZoneController.preload_resources()
 	HealthVitals._ensure_shield_fx_resources()
+
+static var _dust_particle_texture: Texture2D = null
+
+static func _get_dust_particle_texture() -> Texture2D:
+	if _dust_particle_texture != null:
+		return _dust_particle_texture
+	var img := Image.create(128, 128, false, Image.FORMAT_RGBA8)
+	var fn := FastNoiseLite.new()
+	fn.seed = 8821
+	fn.noise_type = FastNoiseLite.TYPE_SIMPLEX_SMOOTH
+	fn.fractal_octaves = 3
+	fn.frequency = 0.05
+	var center := Vector2(64.0, 64.0)
+	for y in range(128):
+		for x in range(128):
+			var d: float = center.distance_to(Vector2(float(x), float(y))) / 64.0
+			if d >= 1.0:
+				img.set_pixel(x, y, Color(0.0, 0.0, 0.0, 0.0))
+				continue
+			var falloff: float = cos(d * PI * 0.5)
+			var n: float = fn.get_noise_2d(float(x), float(y)) * 0.35 + 0.65
+			var alpha: float = clampf(falloff * n * 0.75, 0.0, 1.0)
+			# Warm desert dust tint with subtle noise modulation
+			img.set_pixel(x, y, Color(0.92, 0.83, 0.68, alpha))
+	img.generate_mipmaps()
+	_dust_particle_texture = ImageTexture.create_from_image(img)
+	return _dust_particle_texture
+
+func _setup_desert_dust_wind_system() -> void:
+	# 1. Broad Desert Dust Haze & Wind Drift (covers entire settlement and outer dunes)
+	var fx: FxTuning = FxTuning.get_active()
+	var wind_dir: Vector3 = fx.wind_direction.normalized() if fx.wind_direction.length_squared() > 0.0001 else Vector3.LEFT
+	var dust_particles := GPUParticles3D.new()
+	dust_particles.name = "DesertDustWindParticles"
+	add_child(dust_particles)
+	dust_particles.amount = maxi(fx.dust_amount, 1)
+	dust_particles.emitting = fx.dust_amount > 0
+	dust_particles.lifetime = 11.0
+	dust_particles.preprocess = 6.0
+	dust_particles.randomness = 0.4
+	dust_particles.visibility_aabb = AABB(Vector3(-140.0, -10.0, -120.0), Vector3(280.0, 45.0, 240.0))
+	dust_particles.position = Vector3(15.0, 4.5, 5.0)
+
+	var pmat := ParticleProcessMaterial.new()
+	pmat.emission_shape = ParticleProcessMaterial.EMISSION_SHAPE_BOX
+	pmat.emission_box_extents = Vector3(115.0, 6.5, 95.0)
+	# Dominant desert wind drifting West-South-West with gentle rising turbulence
+	pmat.direction = wind_dir
+	pmat.spread = 16.0
+	pmat.initial_velocity_min = fx.dust_speed_min
+	pmat.initial_velocity_max = maxf(fx.dust_speed_max, fx.dust_speed_min)
+	pmat.gravity = Vector3(0.0, -0.06, 0.0)
+	pmat.angle_min = -180.0
+	pmat.angle_max = 180.0
+	pmat.angular_velocity_min = -12.0
+	pmat.angular_velocity_max = 12.0
+	pmat.scale_min = 2.4
+	pmat.scale_max = 5.2
+
+	var scale_curve := Curve.new()
+	scale_curve.add_point(Vector2(0.0, 0.45))
+	scale_curve.add_point(Vector2(0.25, 1.0))
+	scale_curve.add_point(Vector2(0.75, 1.15))
+	scale_curve.add_point(Vector2(1.0, 1.6))
+	var scale_tex := CurveTexture.new()
+	scale_tex.curve = scale_curve
+	pmat.scale_curve = scale_tex
+
+	var alpha_curve := Curve.new()
+	alpha_curve.add_point(Vector2(0.0, 0.0))
+	alpha_curve.add_point(Vector2(0.18, 0.38))
+	alpha_curve.add_point(Vector2(0.65, 0.32))
+	alpha_curve.add_point(Vector2(1.0, 0.0))
+	var alpha_tex := CurveTexture.new()
+	alpha_tex.curve = alpha_curve
+	pmat.alpha_curve = alpha_tex
+	pmat.color = fx.dust_color
+
+	dust_particles.process_material = pmat
+
+	var draw_mat := StandardMaterial3D.new()
+	draw_mat.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
+	draw_mat.blend_mode = BaseMaterial3D.BLEND_MODE_MIX
+	draw_mat.shading_mode = BaseMaterial3D.SHADING_MODE_PER_VERTEX
+	draw_mat.cull_mode = BaseMaterial3D.CULL_DISABLED
+	draw_mat.billboard_mode = BaseMaterial3D.BILLBOARD_PARTICLES
+	draw_mat.billboard_keep_scale = true
+	draw_mat.vertex_color_use_as_albedo = true
+	draw_mat.albedo_color = Color(1.0, 0.98, 0.94, fx.dust_opacity)
+	draw_mat.albedo_texture = _get_dust_particle_texture()
+	draw_mat.roughness = 0.95
+	# Depth fade ensures seamless intersection with ground, voxel walls, and dunes without clipping seams
+	draw_mat.proximity_fade_enabled = true
+	draw_mat.proximity_fade_distance = 1.6
+
+	var quad := QuadMesh.new()
+	quad.size = Vector2(3.5, 3.5)
+	quad.material = draw_mat
+	dust_particles.draw_pass_1 = quad
+
+	# 2. Fast Ground-Skimming Wind Streaks (low-altitude blowing sand sweeps across streets & alleyways)
+	var sand_skimmer := GPUParticles3D.new()
+	sand_skimmer.name = "GroundSandSkimParticles"
+	add_child(sand_skimmer)
+	sand_skimmer.amount = maxi(fx.skim_amount, 1)
+	sand_skimmer.emitting = fx.skim_amount > 0
+	sand_skimmer.lifetime = 4.2
+	sand_skimmer.preprocess = 3.0
+	sand_skimmer.randomness = 0.5
+	sand_skimmer.visibility_aabb = AABB(Vector3(-90.0, -2.0, -80.0), Vector3(180.0, 12.0, 160.0))
+	sand_skimmer.position = Vector3(10.0, 0.9, 0.0)
+
+	var skim_mat := ParticleProcessMaterial.new()
+	skim_mat.emission_shape = ParticleProcessMaterial.EMISSION_SHAPE_BOX
+	skim_mat.emission_box_extents = Vector3(85.0, 0.8, 70.0)
+	skim_mat.direction = Vector3(wind_dir.x, -0.01, wind_dir.z).normalized()
+	skim_mat.spread = 11.0
+	skim_mat.initial_velocity_min = 8.5
+	skim_mat.initial_velocity_max = 14.5
+	skim_mat.gravity = Vector3(0.0, -0.15, 0.0)
+	skim_mat.scale_min = 1.2
+	skim_mat.scale_max = 2.8
+
+	var skim_alpha := Curve.new()
+	skim_alpha.add_point(Vector2(0.0, 0.0))
+	skim_alpha.add_point(Vector2(0.12, 0.45))
+	skim_alpha.add_point(Vector2(0.70, 0.30))
+	skim_alpha.add_point(Vector2(1.0, 0.0))
+	var skim_alpha_tex := CurveTexture.new()
+	skim_alpha_tex.curve = skim_alpha
+	skim_mat.alpha_curve = skim_alpha_tex
+	skim_mat.color = Color(0.95, 0.86, 0.70, 0.75)
+	sand_skimmer.process_material = skim_mat
+
+	var skim_draw_mat := StandardMaterial3D.new()
+	skim_draw_mat.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
+	skim_draw_mat.blend_mode = BaseMaterial3D.BLEND_MODE_MIX
+	skim_draw_mat.shading_mode = BaseMaterial3D.SHADING_MODE_PER_VERTEX
+	skim_draw_mat.cull_mode = BaseMaterial3D.CULL_DISABLED
+	skim_draw_mat.billboard_mode = BaseMaterial3D.BILLBOARD_PARTICLES
+	skim_draw_mat.billboard_keep_scale = true
+	skim_draw_mat.vertex_color_use_as_albedo = true
+	skim_draw_mat.albedo_color = Color(1.0, 0.96, 0.90, 0.65)
+	skim_draw_mat.albedo_texture = _get_dust_particle_texture()
+	skim_draw_mat.proximity_fade_enabled = true
+	skim_draw_mat.proximity_fade_distance = 0.9
+
+	var skim_quad := QuadMesh.new()
+	skim_quad.size = Vector2(2.8, 1.6)
+	skim_quad.material = skim_draw_mat
+	sand_skimmer.draw_pass_1 = skim_quad
+
+	# 3. Ambient Desert Wind Audio Stream (procedural gentle desert wind loop)
+	_setup_desert_wind_audio()
+
+func _setup_desert_wind_audio() -> void:
+	var fx: FxTuning = FxTuning.get_active()
+	if not fx.wind_enabled:
+		return
+	var wind_player := AudioStreamPlayer.new()
+	wind_player.name = "DesertWindAudio"
+	wind_player.bus = &"Master"
+	wind_player.volume_db = fx.wind_volume_db
+
+	# Optional override: drop wind_loop.wav/.ogg/.mp3 into assets/audio/ambient/
+	for ext in ["wav", "ogg", "mp3"]:
+		var wpath: String = "res://assets/audio/ambient/wind_loop." + ext
+		if ResourceLoader.exists(wpath):
+			var custom: Resource = load(wpath)
+			if custom is AudioStream:
+				wind_player.stream = custom as AudioStream
+				wind_player.autoplay = true
+				add_child(wind_player)
+				return
+
+	# Procedurally generate a gentle continuous stereo wind noise loop (44.1kHz, 3.0s seamless loop)
+	var sample_rate: float = 44100.0
+	var dur_sec: float = 3.0
+	var total_samples: int = int(sample_rate * dur_sec)
+	var pcm := PackedByteArray()
+	pcm.resize(total_samples * 2) # 16-bit mono
+
+	var fn := FastNoiseLite.new()
+	fn.seed = 9912
+	fn.noise_type = FastNoiseLite.TYPE_SIMPLEX_SMOOTH
+	fn.fractal_octaves = 4
+	fn.frequency = 0.012
+
+	for i in range(total_samples):
+		var t_norm: float = float(i) / float(total_samples)
+		# Circular sample for seamless loop
+		var angle: float = t_norm * TAU
+		var nx: float = cos(angle) * 15.0
+		var ny: float = sin(angle) * 15.0
+		var raw_val: float = fn.get_noise_2d(nx, ny)
+		# Gentle low-frequency rumble / breath of desert wind
+		var s: float = clampf(raw_val * 0.42, -0.9, 0.9)
+		var int_val: int = int(s * 32767.0)
+		pcm.encode_s16(i * 2, int_val)
+
+	var stream := AudioStreamWAV.new()
+	stream.format = AudioStreamWAV.FORMAT_16_BITS
+	stream.mix_rate = int(sample_rate)
+	stream.stereo = false
+	stream.loop_mode = AudioStreamWAV.LOOP_FORWARD
+	stream.loop_begin = 0
+	stream.loop_end = total_samples
+	stream.data = pcm
+
+	wind_player.stream = stream
+	wind_player.autoplay = true
+	add_child(wind_player)
+	wind_player.play()
 
 static func _get_micro_detail_normal_map() -> Texture2D:
 	if _micro_normal_tex != null:
@@ -202,31 +453,37 @@ func _setup_voxel_engine() -> void:
 	add_child(swarm_manager)
 
 func _build_compact_arena() -> void:
-	# Ground slab: 40m x 40m (-80..79 cells at 0.25m)
-	for x in range(-80, 80):
-		for z in range(-80, 80):
-			_set_voxel(Vector3i(x, -1, z), VoxelBlockTypes.EARTH, VoxelPhysicsConfig.PhysicsState.TERRAIN_STATIC)
-			_set_voxel(Vector3i(x, 0, z), VoxelBlockTypes.GRASS, VoxelPhysicsConfig.PhysicsState.TERRAIN_STATIC)
+	# Ensure voxel shader renders all buildings across both zones cleanly up to long desert sightlines!
+	var atlas_mat: ShaderMaterial = VoxelBlockTypes.get_atlas_material()
+	if atlas_mat != null:
+		atlas_mat.set_shader_parameter("fade_start", 260.0)
+		atlas_mat.set_shader_parameter("fade_end", 310.0)
 
-	# Destructible concrete cover walls & ore-reinforced flank wall
-	_build_box(Vector3i(-16, 1, -24), Vector3i(16, 12, -21), VoxelBlockTypes.STONE, VoxelPhysicsConfig.PhysicsState.STRUCTURE_STATIC)
-	_build_box(Vector3i(-28, 1, -10), Vector3i(-25, 10, 14), VoxelBlockTypes.STONE, VoxelPhysicsConfig.PhysicsState.STRUCTURE_STATIC)
-	_build_box(Vector3i(24, 1, -12), Vector3i(27, 10, 12), VoxelBlockTypes.ORE, VoxelPhysicsConfig.PhysicsState.STRUCTURE_STATIC)
+	var gy: float = terrain_system.get_ground_height(Vector3.ZERO) if terrain_system != null else 0.25
+	var info: Dictionary = DusthavenOutpostBuilder.build_settlement(self, chunk_store, physics_manager, gy)
+	voxel_adapter.ground_y = gy
+	built_building_count = int(info.get("building_count", 0))
+	built_zone_count = int(info.get("zone_count", 2))
+	_hidden_egg_spots.clear()
+	for pt in (info.get("hidden_egg_spots", []) as Array):
+		_hidden_egg_spots.append(pt as Vector3)
 
-	# Destructible courtyard cover walls, pillars & stone plaza slabs so Boss Ground Slam / High Jump / Fissure visibly crater the battlefield!
-	_build_box(Vector3i(10, 1, -8), Vector3i(15, 7, -6), VoxelBlockTypes.STONE, VoxelPhysicsConfig.PhysicsState.STRUCTURE_STATIC)
-	_build_box(Vector3i(-14, 1, -14), Vector3i(-11, 9, -11), VoxelBlockTypes.STONE, VoxelPhysicsConfig.PhysicsState.STRUCTURE_STATIC)
-	_build_box(Vector3i(6, 1, 6), Vector3i(8, 10, 8), VoxelBlockTypes.STONE, VoxelPhysicsConfig.PhysicsState.STRUCTURE_STATIC)
-	_build_box(Vector3i(-6, 1, -8), Vector3i(6, 1, -2), VoxelBlockTypes.STONE, VoxelPhysicsConfig.PhysicsState.STRUCTURE_STATIC)
-
-	# Central destructible bunker with doorway
-	for y in range(1, 13):
-		for x in range(-8, 9):
-			for z in range(14, 29):
-				var is_wall: bool = (x == -8 or x == 8 or z == 14 or z == 28 or y == 12)
-				var is_door: bool = (z == 14 and absi(x) <= 2 and y <= 8)
-				if is_wall and not is_door:
-					_set_voxel(Vector3i(x, y, z), VoxelBlockTypes.STONE, VoxelPhysicsConfig.PhysicsState.STRUCTURE_STATIC)
+	var doors: Array = info.get("door_spots", []) as Array
+	var swing_idx: int = 0
+	var breach_idx: int = 0
+	for d_entry in doors:
+		var dd := d_entry as Dictionary
+		var d_pos: Vector3 = dd["pos"] as Vector3
+		var d_yaw: float = float(dd["yaw"])
+		var kind: String = String(dd["kind"])
+		if kind == "breach" or kind == "breach_ns":
+			breach_idx += 1
+			var crate_ofs: Vector3 = Vector3(0.0, 0.0, -2.6) if kind == "breach_ns" else Vector3(2.6, 0.0, 0.0)
+			_spawn_breachable_bunker_door(d_pos, d_yaw, breach_idx, crate_ofs)
+		else:
+			swing_idx += 1
+			var open_init: bool = bool(dd.get("start_open", false))
+			_spawn_swing_house_door("SandstoneDoor_%d" % swing_idx, d_pos, d_yaw, open_init)
 
 	chunk_renderer.update_all_chunks()
 
@@ -241,11 +498,54 @@ func _build_box(min_c: Vector3i, max_c: Vector3i, block_type: int, state: int) -
 				_set_voxel(Vector3i(x, y, z), block_type, state)
 
 func _build_semi_realistic_props() -> void:
-	_spawn_car_prop(Vector3(-3.5, 0.25, -2.5), 25.0)
-	_spawn_car_prop(Vector3(6.5, 0.25, -4.0), -35.0)
-	_spawn_tree_prop(Vector3(-11.0, 0.25, 4.0), 1.1)
-	_spawn_tree_prop(Vector3(11.5, 0.25, 2.0), 0.95)
-	_spawn_tree_prop(Vector3(10.0, 0.25, -10.0), 1.25)
+	# Desert vehicles & supply barrels distributed across Zone 1 (Market), Central Boulevard & Zone 2 (Garrison)
+	_spawn_car_prop(Vector3(-12.5, 0.25, 11.5), 22.0)
+	_spawn_car_prop(Vector3(-31.0, 0.25, -8.5), -35.0)
+	_spawn_car_prop(Vector3(18.5, 0.25, -9.5), -18.0)
+	_spawn_desert_barrel_cluster(Vector3(-16.5, 0.25, 3.8))
+	_spawn_desert_barrel_cluster(Vector3(7.6, 0.25, 5.2))
+	_spawn_desert_barrel_cluster(Vector3(33.5, 0.25, -12.0))
+
+func _load_custom_props() -> void:
+	# Designer-editable prop layer: open res://scenes/props/custom_props.tscn, drop props in, save.
+	var path: String = "res://scenes/props/custom_props.tscn"
+	if not ResourceLoader.exists(path):
+		return
+	var packed: PackedScene = load(path) as PackedScene
+	if packed == null:
+		return
+	var layer: Node = packed.instantiate()
+	layer.name = "CustomProps"
+	add_child(layer)
+
+func _spawn_desert_barrel_cluster(pos: Vector3) -> void:
+	var grp := StaticBody3D.new()
+	grp.position = pos
+	grp.collision_layer = 2
+	grp.set_meta(&"surface_type", &"metal")
+	var rust_mat := StandardMaterial3D.new()
+	rust_mat.albedo_color = Color(0.46, 0.25, 0.16)
+	rust_mat.metallic = 0.62
+	rust_mat.roughness = 0.68
+	rust_mat.normal_enabled = true
+	rust_mat.normal_texture = _get_micro_detail_normal_map()
+	for i in range(2):
+		var mi := MeshInstance3D.new()
+		var cyl := CylinderMesh.new()
+		cyl.top_radius = 0.28
+		cyl.bottom_radius = 0.28
+		cyl.height = 0.86
+		cyl.material = rust_mat
+		mi.mesh = cyl
+		mi.position = Vector3(float(i) * 0.62, 0.43, float(i) * 0.22)
+		grp.add_child(mi)
+	var col := CollisionShape3D.new()
+	var cbox := BoxShape3D.new()
+	cbox.size = Vector3(1.2, 0.88, 0.8)
+	col.shape = cbox
+	col.position = Vector3(0.3, 0.44, 0.1)
+	grp.add_child(col)
+	add_child(grp)
 
 func _spawn_car_prop(pos: Vector3, yaw_deg: float) -> void:
 	var car := StaticBody3D.new()
@@ -258,15 +558,12 @@ func _spawn_car_prop(pos: Vector3, yaw_deg: float) -> void:
 	var bm := BoxMesh.new()
 	bm.size = Vector3(1.9, 0.75, 4.2)
 	var car_mat := StandardMaterial3D.new()
-	car_mat.albedo_color = Color(0.16, 0.24, 0.33)
-	car_mat.metallic = 0.78
-	car_mat.roughness = 0.22
-	car_mat.clearcoat_enabled = true
-	car_mat.clearcoat = 0.65
-	car_mat.clearcoat_roughness = 0.12
+	car_mat.albedo_color = Color(0.42, 0.24, 0.16)
+	car_mat.metallic = 0.58
+	car_mat.roughness = 0.62
 	car_mat.normal_enabled = true
 	car_mat.normal_texture = _get_micro_detail_normal_map()
-	car_mat.normal_scale = 0.25
+	car_mat.normal_scale = 0.45
 	bm.material = car_mat
 	body.mesh = bm
 	body.position = Vector3(0.0, 0.55, 0.0)
@@ -399,10 +696,63 @@ func _spawn_supply_crate(crate_name: String, pos: Vector3) -> void:
 	pickup.add_child(pcol)
 	add_child(pickup)
 
-func _spawn_breachable_bunker_door(pos: Vector3) -> void:
+func _spawn_swing_house_door(door_name: String, pos: Vector3, yaw_deg: float, start_open: bool = false) -> void:
+	var hinge := Node3D.new()
+	hinge.name = door_name
+	hinge.position = pos + Vector3(0.0, 0.0, -0.68).rotated(Vector3.UP, deg_to_rad(yaw_deg))
+	hinge.rotation_degrees.y = yaw_deg + (86.0 if start_open else 0.0)
+	hinge.set_meta(&"base_yaw", yaw_deg)
+	hinge.set_meta(&"is_open", start_open)
+	hinge.add_to_group(&"swing_door")
+
+	var body := StaticBody3D.new()
+	body.collision_layer = 2
+	body.set_meta(&"surface_type", &"earth")
+	var col := CollisionShape3D.new()
+	var box := BoxShape3D.new()
+	box.size = Vector3(0.10, 2.10, 1.38)
+	col.shape = box
+	col.position = Vector3(0.0, 1.05, 0.69)
+	body.add_child(col)
+
+	var leaf := MeshInstance3D.new()
+	var lbm := BoxMesh.new()
+	lbm.size = Vector3(0.09, 2.08, 1.36)
+	var dmat := StandardMaterial3D.new()
+	dmat.albedo_color = Color(0.46, 0.31, 0.19)
+	dmat.roughness = 0.82
+	dmat.normal_enabled = true
+	dmat.normal_texture = _get_micro_detail_normal_map()
+	lbm.material = dmat
+	leaf.mesh = lbm
+	leaf.position = Vector3(0.0, 1.04, 0.69)
+	body.add_child(leaf)
+	hinge.add_child(body)
+	add_child(hinge)
+
+func toggle_swing_door(hinge: Node3D, actor_peer: int = 1) -> void:
+	if hinge == null or not is_instance_valid(hinge):
+		return
+	var now_open: bool = not bool(hinge.get_meta(&"is_open", false))
+	var base_y: float = float(hinge.get_meta(&"base_yaw", 0.0))
+	hinge.set_meta(&"is_open", now_open)
+	var target_yaw: float = base_y + (86.0 if now_open else 0.0)
+	var tw: Tween = hinge.create_tween()
+	tw.tween_property(hinge, "rotation_degrees:y", target_yaw, 0.22).set_trans(Tween.TRANS_QUAD).set_ease(Tween.EASE_OUT)
+	ImpactEffect.play_procedural_3d(hinge, &"door", -4.0)
+	if noise_bus != null:
+		noise_bus.emit_noise(hinge.global_position, NoiseEventBus.RADIUS_WALK_STEP * 1.3, NoiseEventBus.TIER_MOVEMENT_LOUD, actor_peer, &"door_open")
+
+func _spawn_breachable_bunker_door(
+	pos: Vector3,
+	yaw_deg: float = 0.0,
+	idx: int = 1,
+	crate_offset: Vector3 = Vector3(2.6, 0.0, 0.0)
+) -> void:
 	var door := StaticBody3D.new()
-	door.name = "BunkerBreachDoor"
+	door.name = "BunkerBreachDoor" if idx == 1 else ("BunkerBreachDoor_%d" % idx)
 	door.position = pos
+	door.rotation_degrees.y = yaw_deg
 	door.collision_layer = 2
 	door.set_meta(&"surface_type", &"metal")
 	door.set_meta(&"locked", true)
@@ -411,27 +761,29 @@ func _spawn_breachable_bunker_door(pos: Vector3) -> void:
 	var col := CollisionShape3D.new()
 	col.name = "DoorCollision"
 	var box := BoxShape3D.new()
-	box.size = Vector3(1.30, 2.05, 0.18)
+	box.size = Vector3(1.42, 2.15, 0.18)
 	col.shape = box
-	col.position = Vector3(0.0, 1.02, 0.0)
+	col.position = Vector3(0.0, 1.07, 0.0)
 	door.add_child(col)
 
 	var panel := MeshInstance3D.new()
 	panel.name = "DoorPanel"
 	var pm := BoxMesh.new()
-	pm.size = Vector3(1.28, 2.02, 0.14)
+	pm.size = Vector3(1.40, 2.12, 0.14)
 	var pmat := StandardMaterial3D.new()
 	pmat.albedo_color = Color(0.32, 0.35, 0.38)
-	pmat.metallic = 0.72
-	pmat.roughness = 0.38
+	pmat.metallic = 0.78
+	pmat.roughness = 0.34
+	pmat.normal_enabled = true
+	pmat.normal_texture = _get_micro_detail_normal_map()
 	pm.material = pmat
 	panel.mesh = pm
-	panel.position = Vector3(0.0, 1.01, 0.0)
+	panel.position = Vector3(0.0, 1.06, 0.0)
 	door.add_child(panel)
 
 	var keypad := Label3D.new()
 	keypad.name = "DoorLabel"
-	keypad.text = "LOCKED BUNKER\nHOLD [E] BREACH"
+	keypad.text = "LOCKED CONCRETE BUNKER\nHOLD [E] BREACH"
 	keypad.font_size = 22
 	keypad.pixel_size = 0.0040
 	keypad.billboard = BaseMaterial3D.BILLBOARD_ENABLED
@@ -440,8 +792,7 @@ func _spawn_breachable_bunker_door(pos: Vector3) -> void:
 	door.add_child(keypad)
 	add_child(door)
 
-	# Bonus supply crate inside the locked bunker
-	_spawn_supply_crate("SupplyCrate_Bunker", Vector3(0.0, 0.25, 5.5))
+	_spawn_supply_crate("SupplyCrate_Bunker_%d" % idx, pos + crate_offset)
 
 func complete_door_breach(door: Node3D) -> void:
 	if door == null or not is_instance_valid(door):
@@ -494,64 +845,102 @@ func _spawn_tactical_sentry_encounter() -> void:
 	add_child(sentry)
 
 func _setup_easter_egg_and_extraction_objective() -> void:
-	# 1. Containment Shrine + Heavy Glowing Easter Egg (South-West sector)
-	var shrine := StaticBody3D.new()
-	shrine.name = "EasterEggShrine"
-	shrine.position = Vector3(-9.5, 0.25, 8.5)
-	shrine.collision_layer = 2
-	shrine.set_meta(&"surface_type", &"stone")
+	# 1. Spawn 5 Hidden Glowing Easter Eggs concealed inside rooms, behind partitions & upstairs across BOTH zones!
+	easter_eggs.clear()
+	var spots: Array[Vector3] = _hidden_egg_spots
+	if spots.is_empty():
+		spots = [Vector3(-41.0, 0.57, 3.8)]
 
-	var s_col := CollisionShape3D.new()
-	var s_cyl := CylinderShape3D.new()
-	s_cyl.radius = 0.72
-	s_cyl.height = 0.32
-	s_col.shape = s_cyl
-	s_col.position = Vector3(0.0, 0.16, 0.0)
-	shrine.add_child(s_col)
-
-	var s_mi := MeshInstance3D.new()
-	var s_mesh := CylinderMesh.new()
-	s_mesh.top_radius = 0.62
-	s_mesh.bottom_radius = 0.76
-	s_mesh.height = 0.32
 	var s_mat := StandardMaterial3D.new()
-	s_mat.albedo_color = Color(0.18, 0.20, 0.25)
-	s_mat.metallic = 0.72
-	s_mat.roughness = 0.28
+	s_mat.albedo_color = Color(0.22, 0.24, 0.28)
+	s_mat.metallic = 0.68
+	s_mat.roughness = 0.32
 	s_mat.normal_enabled = true
 	s_mat.normal_texture = _get_micro_detail_normal_map()
 	s_mat.normal_scale = 0.35
-	s_mesh.material = s_mat
-	s_mi.mesh = s_mesh
-	s_mi.position = Vector3(0.0, 0.16, 0.0)
-	shrine.add_child(s_mi)
-	add_child(shrine)
 
-	easter_egg = GlowingEasterEgg.new()
-	easter_egg.name = "GlowingEasterEgg"
-	easter_egg.position = Vector3(-9.5, 0.57, 8.5)
-	easter_egg.home_spawn_position = easter_egg.position
-	add_child(easter_egg)
+	for i in range(spots.size()):
+		var e_pos: Vector3 = spots[i]
+		var shrine := StaticBody3D.new()
+		shrine.name = "EasterEggPedestal_%d" % (i + 1)
+		shrine.position = Vector3(e_pos.x, e_pos.y - 0.32, e_pos.z)
+		shrine.collision_layer = 2
+		shrine.set_meta(&"surface_type", &"stone")
 
-	# 2. Extraction Zone Pad + Interactive Terminal (North-East sector, ~28m cross-arena escort)
+		var s_col := CollisionShape3D.new()
+		var s_cyl := CylinderShape3D.new()
+		s_cyl.radius = 0.62
+		s_cyl.height = 0.28
+		s_col.shape = s_cyl
+		s_col.position = Vector3(0.0, 0.14, 0.0)
+		shrine.add_child(s_col)
+
+		var s_mi := MeshInstance3D.new()
+		var s_mesh := CylinderMesh.new()
+		s_mesh.top_radius = 0.54
+		s_mesh.bottom_radius = 0.66
+		s_mesh.height = 0.28
+		s_mesh.material = s_mat
+		s_mi.mesh = s_mesh
+		s_mi.position = Vector3(0.0, 0.14, 0.0)
+		shrine.add_child(s_mi)
+		add_child(shrine)
+
+		var ge := GlowingEasterEgg.new()
+		ge.name = "GlowingEasterEgg" if i == 0 else ("GlowingEasterEgg_%d" % (i + 1))
+		ge.egg_id = i
+		ge.hidden_mode = true
+		ge.position = e_pos
+		ge.home_spawn_position = e_pos
+		add_child(ge)
+		easter_eggs.append(ge)
+
+	easter_egg = easter_eggs[0]
+
+	# 2. Extraction Zone Helipad + Interactive Terminal in Zone 2 (East Garrison Compound)
 	extraction_zone = ExtractionZoneController.new()
 	extraction_zone.name = "ExtractionZone"
-	extraction_zone.position = Vector3(10.5, 0.25, -11.5)
+	extraction_zone.position = Vector3(28.0, 0.25, -18.0)
 	extraction_zone.tracked_egg = easter_egg
+	extraction_zone.tracked_eggs = easter_eggs
 	extraction_zone.noise_bus = noise_bus
 	add_child(extraction_zone)
 
-	# 3. Colossal Map-Wide UFO & Low-Gravity Harvester Perimeter (arrives at 20:00 in-game -> 30:00)
+	# 3. Colossal Map-Wide UFO & Low-Gravity Harvester Perimeter (120m diameter covering both Zone 1 & Zone 2!)
 	shrinking_zone = ShrinkingZoneController.new()
 	shrinking_zone.name = "ShrinkingZone"
-	shrinking_zone.position = Vector3(4.5, 0.25, -4.5)
+	shrinking_zone.position = Vector3(2.0, 0.25, -4.0)
 	shrinking_zone.arena_root = self
 	shrinking_zone.chunk_store = chunk_store
 	shrinking_zone.physics_manager = physics_manager
 	shrinking_zone.match_duration_sec = PLAYTEST_DURATION_SEC
-	shrinking_zone.ufo_arrival_elapsed_sec = 1200.0 # 20 minutes in-game
-	shrinking_zone.shrink_start_elapsed_sec = 1200.0 # UFO arrival triggers perimeter harvest shrink
+	shrinking_zone.ufo_arrival_elapsed_sec = 1020.0 # 17:00 in-game
+	shrinking_zone.shrink_start_elapsed_sec = 1020.0 # UFO arrival triggers perimeter harvest shrink
 	add_child(shrinking_zone)
+
+	# 4. GoalManager + 5 Marker3D positions (GoalA..GoalE)
+	var goal_coords: Array[Vector3] = _custom_goal_coords if not _custom_goal_coords.is_empty() else [
+		Vector3(28.0, 0.25, -18.0),
+		Vector3(-24.0, 0.25, -12.0),
+		Vector3(14.0, 0.25, 14.0),
+		Vector3(-18.0, 0.25, 18.0),
+		Vector3(2.0, 0.25, -4.0),
+	]
+	if not goal_coords.is_empty():
+		extraction_zone.position = goal_coords[0]
+	var goal_markers: Array[Marker3D] = []
+	for gi in range(goal_coords.size()):
+		var gm_node := Marker3D.new()
+		gm_node.name = "Goal%s" % char(65 + gi)
+		gm_node.position = goal_coords[gi]
+		add_child(gm_node)
+		goal_markers.append(gm_node)
+
+	goal_manager = GoalManager.new()
+	goal_manager.name = "GoalManager"
+	add_child(goal_manager)
+	goal_manager.setup(extraction_zone, shrinking_zone, goal_markers)
+	extraction_zone.goal_manager = goal_manager
 
 func _setup_recast_navigation() -> void:
 	nav_region = NavigationRegion3D.new()
@@ -568,14 +957,19 @@ func _setup_recast_navigation() -> void:
 
 	var src_geom := NavigationMeshSourceGeometryData3D.new()
 	NavigationServer3D.parse_source_geometry_data(nav_mesh, src_geom, self)
+	# Cover both Zone 1 (West Market) and Zone 2 (East Garrison) leveled Terrain3D floor!
+	src_geom.add_faces(PackedVector3Array([
+		Vector3(-52.0, 0.25, -42.0), Vector3(52.0, 0.25, -42.0), Vector3(52.0, 0.25, 42.0),
+		Vector3(-52.0, 0.25, -42.0), Vector3(52.0, 0.25, 42.0), Vector3(-52.0, 0.25, 42.0),
+	]), Transform3D.IDENTITY)
 	NavigationServer3D.bake_from_source_geometry_data(nav_mesh, src_geom)
 
 	if nav_mesh.get_polygon_count() == 0:
 		nav_mesh.set_vertices(PackedVector3Array([
-			Vector3(-19.5, 0.25, -19.5),
-			Vector3(19.5, 0.25, -19.5),
-			Vector3(19.5, 0.25, 19.5),
-			Vector3(-19.5, 0.25, 19.5),
+			Vector3(-50.0, 0.25, -40.0),
+			Vector3(50.0, 0.25, -40.0),
+			Vector3(50.0, 0.25, 40.0),
+			Vector3(-50.0, 0.25, 40.0),
 		]))
 		nav_mesh.add_polygon(PackedInt32Array([0, 1, 2, 3]))
 
@@ -681,6 +1075,10 @@ func _setup_combat_and_network() -> void:
 		smoke_manager
 	)
 	add_child(session_manager)
+	if extraction_zone != null:
+		extraction_zone.session_manager = session_manager
+		extraction_zone.deliverer_bonus_awarded.connect(session_manager.award_points)
+		extraction_zone.cashout_payout_awarded.connect(session_manager.award_points)
 	session_manager.local_player_spawned.connect(_on_local_player_spawned)
 	session_manager.session_status_changed.connect(_on_session_status_changed)
 
@@ -753,10 +1151,16 @@ func _on_radial_slot_selected(slot_id: StringName) -> void:
 		player.handle_radial_selection(slot_id)
 
 func _process(delta: float) -> void:
-	_remaining_sec = maxf(0.0, _remaining_sec - delta)
+	if _match_ended:
+		return
+	var is_authoritative := (not multiplayer.has_multiplayer_peer() or multiplayer.is_server())
+	if is_authoritative:
+		_remaining_sec = maxf(0.0, _remaining_sec - delta)
 	var elapsed_sec: float = PLAYTEST_DURATION_SEC - _remaining_sec
 	if shrinking_zone != null:
 		shrinking_zone.set_match_elapsed_seconds(elapsed_sec)
+	if goal_manager != null:
+		goal_manager.update_match_elapsed(elapsed_sec)
 
 	if hud != null:
 		var outside_perimeter: bool = (
@@ -801,8 +1205,25 @@ func _process(delta: float) -> void:
 				carrying_now,
 				extraction_zone.is_egg_in_extraction_zone(),
 				extraction_zone.state,
-				extraction_zone.countdown_remaining
+				extraction_zone.countdown_remaining,
+				extraction_zone.extracted_count,
+				extraction_zone.get_total_egg_count()
 			)
+			if goal_manager != null and player != null and is_instance_valid(player):
+				var goal_dist: float = player.global_position.distance_to(goal_manager.get_active_goal_position())
+				hud.set_goal_and_cashout_state(
+					goal_manager.get_active_goal_name(),
+					goal_dist,
+					goal_manager.seconds_until_relocation,
+					goal_manager.warning_active,
+					goal_manager.get_next_goal_name(),
+					goal_manager.is_final_phase,
+					extraction_zone.current_holder_team,
+					extraction_zone.pot_value,
+					extraction_zone.countdown_remaining,
+					extraction_zone.state,
+					session_manager.team_scores if session_manager != null else {}
+				)
 
 		# Live authoritative smoke coverage check: shows when enemies inside smoke coverage are blinded
 		var any_enemy_blinded: bool = false
@@ -818,5 +1239,157 @@ func _process(delta: float) -> void:
 	if _remaining_sec <= 0.0:
 		if _auto_exit_on_timer:
 			get_tree().quit(0)
-		else:
-			_remaining_sec = PLAYTEST_DURATION_SEC
+		elif not multiplayer.has_multiplayer_peer() or multiplayer.is_server():
+			_end_match()
+
+func _end_match() -> void:
+	if _match_ended:
+		return
+	if extraction_zone != null and extraction_zone.has_method("resolve_cycle_payout"):
+		extraction_zone.resolve_cycle_payout(true)
+	var score_lines: Array[String] = []
+	var best_team: int = -1
+	var best_score: int = -1
+	var tied: bool = false
+
+	if session_manager != null:
+		var team_ids: Array = []
+		for pid_val in session_manager.players.keys():
+			var tid: int = session_manager.get_team_id(int(pid_val))
+			if not team_ids.has(tid):
+				team_ids.append(tid)
+		for tid_val in session_manager.team_scores.keys():
+			var tid: int = int(tid_val)
+			if not team_ids.has(tid):
+				team_ids.append(tid)
+		team_ids.sort()
+		for tid_v in team_ids:
+			var tid: int = int(tid_v)
+			var pts: int = session_manager.get_team_score(tid)
+			score_lines.append("Team %d: %d pts" % [tid, pts])
+			if pts > best_score:
+				best_score = pts
+				best_team = tid
+				tied = false
+			elif pts == best_score:
+				tied = true
+
+	var winner_text: String = "MATCH COMPLETE — DRAW"
+	if best_team > 0 and not tied:
+		winner_text = "MATCH COMPLETE — TEAM %d WINS! (%d PTS)" % [best_team, best_score]
+	var scores_text: String = "\n".join(score_lines) if not score_lines.is_empty() else "No active players"
+	apply_replicated_match_end(winner_text, scores_text)
+	if session_manager != null and multiplayer.has_multiplayer_peer() and multiplayer.is_server():
+		session_manager.broadcast_match_ended.rpc(winner_text, scores_text)
+
+func apply_replicated_match_end(winner_text: String, scores_text: String) -> void:
+	if _match_ended:
+		return
+	_match_ended = true
+	_remaining_sec = 0.0
+	if player != null and is_instance_valid(player):
+		player.set_physics_process(false)
+		player.set_process_input(false)
+	if session_manager != null:
+		for pid in session_manager.players:
+			var p := session_manager.players[pid] as HybridPlayer
+			if p != null and is_instance_valid(p):
+				p.set_physics_process(false)
+				p.set_process_input(false)
+	if swarm_manager != null:
+		swarm_manager.set_physics_process(false)
+	if extraction_zone != null:
+		extraction_zone.set_physics_process(false)
+	if shrinking_zone != null:
+		shrinking_zone.set_physics_process(false)
+	Input.set_mouse_mode(Input.MOUSE_MODE_VISIBLE)
+	if hud != null:
+		hud.show_match_end_overlay(winner_text, scores_text)
+
+func _run_snapshot_capture_sequence(out_dir: String) -> void:
+	if DisplayServer.get_name() == "headless":
+		get_tree().quit(0)
+		return
+	Input.set_mouse_mode(Input.MOUSE_MODE_VISIBLE)
+	DisplayServer.window_set_size(Vector2i(1600, 900))
+	DirAccess.make_dir_recursive_absolute(out_dir)
+
+	# Keep showcase shot clean of stray turret scan/laser fire while preserving normal gameplay outside --capture-snaps
+	var turret := get_node_or_null("CompoundSentryTurret") as SentryTurret
+	if turret != null:
+		turret.set_physics_process(false)
+		turret.set_process(false)
+		turret.visible = false
+	if player != null and player.vitals != null:
+		player.vitals.reset_full()
+
+	# Open SE Adobe Workshop hinged door so Shot 3 & Shot 4 clearly showcase walk-in hinged doors!
+	var se_door := get_node_or_null("ShantyDoor_3") as Node3D
+	if se_door != null and not bool(se_door.get_meta(&"is_open", false)):
+		toggle_swing_door(se_door, 1)
+
+	var snap_cam := Camera3D.new()
+	snap_cam.fov = 52.0
+	snap_cam.far = 850.0
+	add_child(snap_cam)
+
+	# Let Terrain3D GPU clipmap, 1024px PBR textures, SSR, volumetric fog & particles warm up
+	for _i in range(24):
+		await get_tree().process_frame
+
+	# Shot 1: Grand Two-Zone Aerial Overview (Zone 1 West Sandstone Market + Central Crossroads + Zone 2 East Concrete/Sandstone Garrison + Mesas)
+	if hud != null:
+		hud.visible = false
+	snap_cam.current = true
+	snap_cam.fov = 54.0
+	snap_cam.global_position = Vector3(-2.0, 26.5, 62.0)
+	snap_cam.look_at(Vector3(0.0, 2.5, -16.0), Vector3.UP)
+	for _i in range(12):
+		await get_tree().process_frame
+	var p1: String = out_dir.path_join("dusthaven_2zone_01_wide_overview.png")
+	var img1: Image = get_viewport().get_texture().get_image()
+	img1.save_png(p1)
+	print("SNAP_SAVED=", p1)
+
+	# Shot 2: Live Raider 3rd-Person Playable Street View (looking across Central Plaza between Pure Sandstone 2-Story Hall & Pure Concrete Armory)
+	if hud != null:
+		hud.visible = true
+	if player != null and player.get_camera() != null:
+		player.vitals.reset_full()
+		player.global_position = Vector3(-2.5, 0.35, 16.5)
+		player._aim_yaw = -0.08
+		player._pitch = -0.02
+		player.get_camera().current = true
+	for _i in range(12):
+		await get_tree().process_frame
+	var p2: String = out_dir.path_join("dusthaven_2zone_02_raider_gameplay.png")
+	var img2: Image = get_viewport().get_texture().get_image()
+	img2.save_png(p2)
+	print("SNAP_SAVED=", p2)
+
+	# Shot 3: Architectural Material Consistency Showcase (Pure Dressed Sandstone Walls, Pure Poured Concrete Bunker, Pure Wood Stairs & Reflective Glass Windows)
+	if hud != null:
+		hud.visible = false
+	snap_cam.current = true
+	snap_cam.fov = 52.0
+	snap_cam.global_position = Vector3(2.5, 5.6, 22.5)
+	snap_cam.look_at(Vector3(21.5, 2.8, 3.5), Vector3.UP)
+	for _i in range(10):
+		await get_tree().process_frame
+	var p3: String = out_dir.path_join("dusthaven_2zone_03_material_consistency.png")
+	var img3: Image = get_viewport().get_texture().get_image()
+	img3.save_png(p3)
+	print("SNAP_SAVED=", p3)
+
+	# Shot 4: Hidden Glowing Easter Egg Concealed Inside Z1-3 Sandstone Villa Behind Interior Sandstone Partition & Wood Crates
+	snap_cam.fov = 64.0
+	snap_cam.global_position = Vector3(-40.4, 1.52, -0.2)
+	snap_cam.look_at(Vector3(-41.1, 0.78, 3.8), Vector3.UP)
+	for _i in range(10):
+		await get_tree().process_frame
+	var p4: String = out_dir.path_join("dusthaven_2zone_04_hidden_easter_egg.png")
+	var img4: Image = get_viewport().get_texture().get_image()
+	img4.save_png(p4)
+	print("SNAP_SAVED=", p4)
+
+	get_tree().quit(0)
