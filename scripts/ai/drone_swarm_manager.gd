@@ -20,9 +20,12 @@ var voxel_adapter: VoxelImpactAdapter
 
 var active_drones: Array[CombatDrone] = []
 var active_monster: VirtualMonster = null
+## Boss data sheet used for the next summon. Null = res://data/bosses/virtual_guardian.tres
+var boss_profile: BossProfile = null
 var summon_countdown: float = 60.0
 
 var _summoning_group: Array[CombatDrone] = []
+var _saved_summon_vitals: Dictionary = {} # CombatDrone -> Dictionary
 var _summon_focal: Vector3 = Vector3.ZERO
 var _summon_elapsed: float = 0.0
 var _is_summoning: bool = false
@@ -34,12 +37,12 @@ var _vortex_ring: MeshInstance3D
 var _respawn_timers: Array[float] = []
 var _hud_emit_accum: float = 0.0
 
-# Map-wide 4-quadrant patrol circuits spanning the entire arena (Shrine, Courtyard, Sentry Lane, Extraction Zone)
+# Map-wide patrol circuits spanning BOTH Zone 1 (West Market), Central Crossroads, and Zone 2 (East Extraction Garrison)
 const PATROL_ROUTES: Array[Array] = [
-	[Vector3(-12.5, 2.55, -11.5), Vector3(0.0, 2.55, -14.0), Vector3(11.5, 2.55, -10.5), Vector3(-4.0, 2.55, -4.5)],
-	[Vector3(12.5, 2.55, -9.5), Vector3(14.0, 2.55, 6.5), Vector3(3.5, 2.55, 12.0), Vector3(5.5, 2.55, -3.5)],
-	[Vector3(-12.0, 2.55, 10.5), Vector3(-14.5, 2.55, -3.5), Vector3(-6.0, 2.55, -9.0), Vector3(-3.5, 2.55, 5.5)],
-	[Vector3(11.5, 2.55, 11.0), Vector3(-2.5, 2.55, 13.5), Vector3(-11.0, 2.55, 6.0), Vector3(4.5, 2.55, 2.5)],
+	[Vector3(-32.0, 2.75, -18.0), Vector3(-14.0, 2.75, -24.0), Vector3(-14.0, 2.75, -2.0), Vector3(-32.0, 2.75, 12.0)],
+	[Vector3(-30.0, 2.75, 16.0), Vector3(-12.0, 2.75, 18.0), Vector3(2.0, 2.75, 8.0), Vector3(-14.0, 2.75, -6.0)],
+	[Vector3(18.0, 2.75, -20.0), Vector3(34.0, 2.75, -18.0), Vector3(32.0, 2.75, -2.0), Vector3(4.0, 2.75, -6.0)],
+	[Vector3(20.0, 2.75, 16.0), Vector3(35.0, 2.75, 14.0), Vector3(32.0, 2.75, -8.0), Vector3(16.0, 2.75, 2.0)],
 ]
 
 func setup(
@@ -138,13 +141,8 @@ func _physics_process(delta: float) -> void:
 
 	if _is_summoning:
 		_update_active_summon(delta)
-	elif active_monster == null:
-		summon_countdown = maxf(0.0, summon_countdown - delta)
-		if _rally_active:
-			_update_scheduled_summon_rally(delta)
-		elif summon_countdown <= 0.0 and _summon_cooldown <= 0.0:
-			if not _check_four_drone_cluster():
-				trigger_scheduled_summon_rally()
+	elif active_monster == null and _summon_cooldown <= 0.0:
+		_check_four_drone_cluster()
 
 	_hud_emit_accum += delta
 	if _hud_emit_accum >= 0.12:
@@ -218,21 +216,27 @@ func _resolve_summon_focal_near_players() -> Vector3:
 		for child in arena_root.get_children():
 			if child is HybridPlayer and (child as HybridPlayer).vitals.is_alive():
 				var p_pos: Vector3 = (child as HybridPlayer).global_position
-				return Vector3(
-					clampf(p_pos.x, -12.0, 12.0),
+				var candidate := Vector3(
+					clampf(p_pos.x, -42.0, 42.0),
 					0.25,
-					clampf(p_pos.z - 4.5, -14.0, 10.0)
+					clampf(p_pos.z - 4.5, -32.0, 30.0)
 				)
+				var space: PhysicsDirectSpaceState3D = get_world_3d().direct_space_state if is_inside_tree() and get_world_3d() != null else null
+				if space != null:
+					var hit: Dictionary = space.intersect_ray(PhysicsRayQueryParameters3D.create(candidate + Vector3(0.0, 0.5, 0.0), candidate + Vector3(0.0, 18.0, 0.0), 2))
+					if not hit.is_empty():
+						return Vector3(0.0, 0.25, clampf(p_pos.z, -32.0, 30.0))
+				return candidate
 	return Vector3(0.0, 0.25, -4.0)
 
 func _check_four_drone_cluster() -> bool:
 	if active_drones.size() < required_cluster_drones:
 		return false
 
-	# Collect alerted drones (Alert Level >= 1 chasing/searching in the same area)
+	# Collect attacking drones (Alert Level >= 3)
 	var alerted: Array[CombatDrone] = []
 	for d in active_drones:
-		if d.alert_level >= CombatDrone.AlertLevel.LEVEL_1_INVESTIGATE:
+		if d.alert_level >= CombatDrone.AlertLevel.LEVEL_3_HOSTILE:
 			alerted.append(d)
 
 	if alerted.size() < required_cluster_drones:
@@ -264,9 +268,14 @@ func _begin_level_4_summon(summoners: Array[CombatDrone], focal_pt: Vector3) -> 
 	_summon_elapsed = 0.0
 	_summon_focal = focal_pt
 	_summoning_group.clear()
+	_saved_summon_vitals.clear()
 	for d in summoners:
 		d.rally_for_summon = false
 		_summoning_group.append(d)
+		if d.vitals != null:
+			_saved_summon_vitals[d] = {"max_shield": d.vitals.max_shield, "shield": d.vitals.shield}
+			d.vitals.max_shield = 1000.0
+			d.vitals.shield = 1000.0
 		d.enter_level_4_summon(_summon_focal)
 
 	if _vortex_ring != null:
@@ -296,8 +305,10 @@ func _complete_monster_summon() -> void:
 		_vortex_ring.visible = false
 	for d in _summoning_group:
 		if is_instance_valid(d) and d.vitals.is_alive():
+			_restore_summon_vitals(d)
 			d.exit_level_4_summon(CombatDrone.AlertLevel.LEVEL_3_HOSTILE)
 	_summoning_group.clear()
+	_saved_summon_vitals.clear()
 	call_deferred("_deferred_spawn_monster", _summon_focal)
 
 func _deferred_spawn_monster(focal: Vector3) -> void:
@@ -317,9 +328,11 @@ func _deferred_spawn_monster(focal: Vector3) -> void:
 			spawn_pt = (hit["position"] as Vector3) + Vector3(0.0, 0.15, 0.0)
 
 	active_monster = VirtualMonster.new()
+	active_monster.profile = boss_profile
 	active_monster.name = "SummonedVirtualMonster"
 	active_monster.voxel_adapter = voxel_adapter
 	active_monster.smoke_manager = smoke_manager
+	active_monster.noise_bus = noise_bus
 	active_monster.position = spawn_pt
 	arena_root.add_child(active_monster)
 	active_monster.monster_defeated.connect(func() -> void:
@@ -338,8 +351,16 @@ func _abort_summon() -> void:
 		_vortex_ring.visible = false
 	for d in _summoning_group:
 		if is_instance_valid(d) and d.vitals.is_alive():
+			_restore_summon_vitals(d)
 			d.exit_level_4_summon(CombatDrone.AlertLevel.LEVEL_3_HOSTILE)
 	_summoning_group.clear()
+	_saved_summon_vitals.clear()
+
+func _restore_summon_vitals(d: CombatDrone) -> void:
+	if _saved_summon_vitals.has(d) and d.vitals != null:
+		var saved: Dictionary = _saved_summon_vitals[d]
+		d.vitals.max_shield = float(saved.get("max_shield", d.vitals.max_shield))
+		d.vitals.shield = minf(d.vitals.max_shield, float(saved.get("shield", d.vitals.shield)))
 
 func _count_valid_summoners() -> int:
 	var c: int = 0
