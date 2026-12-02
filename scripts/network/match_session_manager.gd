@@ -145,14 +145,19 @@ func get_ring_spawn_position(for_peer_id: int) -> Vector3:
 	var my_team: int = get_team_id(for_peer_id)
 	var best_pos: Vector3 = center + Vector3(outer_r, 0.35, 0.0)
 	var best_min_enemy_dist: float = -1.0
-	for i in range(12):
-		var ang: float = (TAU * float(i)) / 12.0
-		var r: float = lerpf(inner_r, outer_r, 0.5)
-		var cand := Vector3(
-			clampf(center.x + cos(ang) * r, -48.0, 48.0),
-			0.40,
-			clampf(center.z + sin(ang) * r, -48.0, 48.0)
-		)
+	var space: PhysicsDirectSpaceState3D = arena_root.get_world_3d().direct_space_state if arena_root != null and arena_root.get_world_3d() != null else null
+	var found_clear: bool = false
+	for i in range(24):
+		var ang: float = randf() * TAU
+		var r: float = randf_range(inner_r, outer_r)
+		var probe := Vector3(clampf(center.x + cos(ang) * r, -52.0, 52.0), center.y + 6.0, clampf(center.z + sin(ang) * r, -52.0, 52.0))
+		var ground: Variant = _ground_below(space, probe, 16.0)
+		if ground == null:
+			continue
+		var cand: Vector3 = (ground as Vector3) + Vector3(0.0, 0.05, 0.0)
+		if not _spawn_is_clear(space, cand):
+			continue
+		found_clear = true
 		var min_d: float = 9999.0
 		for pid in players:
 			var op := players[pid] as HybridPlayer
@@ -161,7 +166,30 @@ func get_ring_spawn_position(for_peer_id: int) -> Vector3:
 		if min_d > best_min_enemy_dist:
 			best_min_enemy_dist = min_d
 			best_pos = cand
+	if not found_clear:
+		push_warning("get_ring_spawn_position: no clear ring spawn found around %s" % str(center))
 	return best_pos
+
+func _ground_below(space: PhysicsDirectSpaceState3D, from: Vector3, depth: float) -> Variant:
+	if space == null:
+		return from + Vector3(0.0, -6.0, 0.0)
+	var q := PhysicsRayQueryParameters3D.create(from, from + Vector3(0.0, -depth, 0.0), 2)
+	var hit: Dictionary = space.intersect_ray(q)
+	if hit.is_empty() or (hit["normal"] as Vector3).y < 0.7:
+		return null
+	return hit["position"]
+
+func _spawn_is_clear(space: PhysicsDirectSpaceState3D, pos: Vector3) -> bool:
+	if space == null:
+		return true
+	var cap := CapsuleShape3D.new()
+	cap.radius = 0.4
+	cap.height = 1.8
+	var q := PhysicsShapeQueryParameters3D.new()
+	q.shape = cap
+	q.collision_mask = 2
+	q.transform = Transform3D(Basis.IDENTITY, pos + Vector3(0.0, 1.0, 0.0))
+	return space.intersect_shape(q, 1).is_empty()
 
 func check_last_team_standing() -> void:
 	if not _is_authoritative() or players.size() <= 1:
@@ -389,13 +417,15 @@ func replicate_goal_state(
 	warn_idx: int,
 	warn_pos: Vector3,
 	warn_sec: float,
-	final_phase: bool
+	final_phase: bool,
+	cycle_idx: int = 0,
+	final_cycle: bool = false
 ) -> void:
 	if arena_root == null or multiplayer.is_server():
 		return
 	var gm := arena_root.get_node_or_null("GoalManager") as GoalManager
 	if gm != null:
-		gm.apply_replicated_goal_state(idx, goal_pos, warn_active, warn_idx, warn_pos, warn_sec, final_phase)
+		gm.apply_replicated_goal_state(idx, goal_pos, warn_active, warn_idx, warn_pos, warn_sec, final_phase, cycle_idx, final_cycle)
 
 @rpc("authority", "call_remote", "reliable")
 func replicate_scores(new_scores: Dictionary) -> void:
@@ -688,7 +718,8 @@ func _physics_process(delta: float) -> void:
 				replicate_goal_state.rpc(
 					gm.active_goal_index, gm.get_active_goal_position(),
 					gm.warning_active, gm.warning_target_index, w_pos,
-					gm.seconds_until_relocation, gm.is_final_phase
+					gm.seconds_until_relocation, gm.is_final_phase,
+					gm.current_cycle_index, gm.is_final_cycle()
 				)
 			for n in arena_root.get_tree().get_nodes_in_group(&"easter_egg"):
 				if n is GlowingEasterEgg:

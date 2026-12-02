@@ -247,9 +247,13 @@ func apply_replicated_goal_state(
 	warn_idx: int,
 	warn_pos: Vector3,
 	warn_sec: float,
-	final_phase: bool
+	final_phase: bool,
+	cycle_idx: int = 0,
+	final_cycle: bool = false
 ) -> void:
 	active_goal_index = idx
+	current_cycle_index = cycle_idx
+	_is_final_cycle_flag = final_cycle
 	warning_active = warn_active
 	warning_target_index = warn_idx
 	seconds_until_relocation = warn_sec
