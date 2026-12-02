@@ -10,8 +10,8 @@ void fragment() {
     vec2  uv   = UV - vec2(0.5);
     float dist = length(uv);
 
-    float fade  = smoothstep(0.8, 0.2, dist);
-    float edge  = smoothstep(0.5, 0.5 - edge_softness, dist);
+    float fade  = 1.0 - smoothstep(0.2, 0.8, dist);
+    float edge  = 1.0 - smoothstep(0.5 - edge_softness, 0.5, dist);
     float pulse = 0.85 + 0.15 * sin(TIME * speed * 6.0);
 
     float final = fade * edge * glow_strength * pulse;

@@ -123,13 +123,67 @@ static func get_tile_array() -> Texture2DArray:
 	_tile_array = build_tile_array(img)
 	return _tile_array
 
+static var voxel_quality: String = "high" # "low" (64px, no normals) or "high" (128px, normals on)
+
+static func _build_material_class_array() -> PackedFloat32Array:
+	var arr := PackedFloat32Array()
+	arr.resize(16)
+	for layer in [1, 6]:
+		arr[layer] = 1.0 # Sandstone
+	for layer in [8, 9]:
+		arr[layer] = 2.0 # Concrete
+	arr[3] = 3.0 # Glass
+	return arr
+
+static func _build_tile_scale_array() -> PackedFloat32Array:
+	var arr := PackedFloat32Array()
+	arr.resize(16)
+	arr.fill(0.25)
+	return arr
+
+static func _build_pbr_array(suffix: String, size: int, fallback: Texture2DArray) -> Texture2DArray:
+	var images: Array[Image] = []
+	for layer in range(16):
+		var mat_name: String = "wood"
+		if layer == 1 or layer == 6:
+			mat_name = "sandstone"
+		elif layer == 8 or layer == 9:
+			mat_name = "concrete"
+		var p: String = "res://assets/textures/voxels/pbr/%s_%s.png" % [mat_name, suffix]
+		if not ResourceLoader.exists(p):
+			return fallback
+		var tex := load(p) as Texture2D
+		if tex == null:
+			return fallback
+		var img: Image = tex.get_image()
+		if img.is_compressed():
+			img.decompress()
+		img.convert(Image.FORMAT_RGBA8)
+		img.resize(size, size, Image.INTERPOLATE_LANCZOS)
+		img.generate_mipmaps()
+		images.append(img)
+	var arr := Texture2DArray.new()
+	arr.create_from_images(images)
+	return arr
+
 ## Returns the unified Texture2DArray material used for single-draw-call chunk rendering.
 static func get_atlas_material() -> ShaderMaterial:
 	if _atlas_material != null:
 		return _atlas_material
 	_atlas_material = ShaderMaterial.new()
 	_atlas_material.shader = load("res://assets/shaders/voxel_atlas.gdshader")
-	_atlas_material.set_shader_parameter("tiles", get_tile_array())
+	var high_q: bool = (voxel_quality == "high")
+	var tile_sz: int = 128 if high_q else 64
+	var fallback: Texture2DArray = get_tile_array()
+	var albedo_arr: Texture2DArray = _build_pbr_array("albedo", tile_sz, fallback)
+	var normal_arr: Texture2DArray = _build_pbr_array("normal", tile_sz, fallback) if high_q else fallback
+	var rough_arr: Texture2DArray = _build_pbr_array("roughness", tile_sz, fallback) if high_q else fallback
+	_atlas_material.set_shader_parameter("tiles", albedo_arr)
+	_atlas_material.set_shader_parameter("normals", normal_arr)
+	_atlas_material.set_shader_parameter("roughness_tex", rough_arr)
+	_atlas_material.set_shader_parameter("material_class", _build_material_class_array())
+	_atlas_material.set_shader_parameter("tile_scale", _build_tile_scale_array())
+	_atlas_material.set_shader_parameter("use_normal_maps", high_q and normal_arr != fallback)
 	return _atlas_material
 
 ## Returns the shared visual material used for a block material. Earth/Stone/Wood
