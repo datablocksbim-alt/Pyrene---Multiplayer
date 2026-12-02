@@ -109,6 +109,8 @@ func update_match_elapsed(elapsed_sec: float) -> void:
 	is_final_phase = _elapsed_sec >= tuning.final_phase_elapsed_sec
 
 	if target_cycle != current_cycle_index and target_cycle < _cycle_sequence.size():
+		if extraction_zone != null and extraction_zone.has_method("resolve_cycle_payout"):
+			extraction_zone.resolve_cycle_payout(current_cycle_index == _cycle_sequence.size() - 1)
 		current_cycle_index = target_cycle
 		_relocate_to(_cycle_sequence[current_cycle_index])
 

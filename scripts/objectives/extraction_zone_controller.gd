@@ -42,6 +42,7 @@ var session_manager: MatchSessionManager = null
 
 var current_holder_team: int = -1
 var pot_value: float = 0.0
+var placed_egg_count: int = 0
 var capture_progress: float = 0.0
 var capturing_team: int = -1
 
@@ -213,7 +214,7 @@ func is_player_in_zone(player: HybridPlayer) -> bool:
 func can_deliver_egg(player: HybridPlayer) -> bool:
 	if player == null or not is_instance_valid(player) or not player.is_carrying_heavy_item():
 		return false
-	if state != State.STANDBY and state != State.COUNTDOWN_ACTIVE:
+	if cycle_phase != CyclePhase.PLACEMENT:
 		return false
 	return is_player_in_zone(player) or player.global_position.distance_to(get_terminal_global_position()) <= terminal_interact_radius
 
@@ -223,59 +224,50 @@ func deliver_egg(player: HybridPlayer) -> bool:
 	var egg: GlowingEasterEgg = player.carried_egg
 	if egg == null or not is_instance_valid(egg):
 		return false
-
-	var mult: float = 1.0
-	if tuning != null and goal_manager != null and goal_manager.is_final_phase:
-		mult = tuning.final_phase_multiplier
-	var egg_val: float = egg.current_heat_value * mult
-	var team_id: int = session_manager.get_team_id(player.peer_id) if session_manager != null else player.peer_id
-	var deliv_share: float = tuning.deliverer_share if tuning != null else 0.20
-	var deliverer_pts: int = int(round(egg_val * deliv_share))
-
-	var respawn_delay: float = tuning.egg_respawn_delay_sec if tuning != null else 10.0
-	egg.mark_extracted(respawn_delay)
-	pot_value += egg_val
-
-	if state == State.STANDBY:
-		state = State.COUNTDOWN_ACTIVE
-		countdown_remaining = tuning.cashout_duration_sec if tuning != null else extraction_duration_sec
-		current_holder_team = team_id
-		_siren_pulse_accum = 0.0
-		if noise_bus != null:
-			var n_rad: float = tuning.cashout_noise_radius if tuning != null else 38.0
-			noise_bus.emit_noise(global_position, n_rad, NoiseEventBus.TIER_COMBAT_LETHAL, player.peer_id, &"cashout_start")
-		terminal_activated.emit(player.peer_id, countdown_remaining)
-	elif state == State.COUNTDOWN_ACTIVE:
-		# Double Jeopardy: second egg adds to pot and resets timer to double_jeopardy_timer_sec
-		countdown_remaining = tuning.double_jeopardy_timer_sec if tuning != null else 30.0
-
+	egg.mark_extracted(-1.0)
+	pot_value += egg.current_heat_value
+	placed_egg_count += 1
 	ImpactEffect.play_procedural_3d(terminal_node, &"hit_marker", -1.5)
-	if deliverer_pts > 0:
-		deliverer_bonus_awarded.emit(team_id, deliverer_pts)
 	_refresh_visuals(true)
-	extraction_state_changed.emit(state, countdown_remaining, true)
+	extraction_state_changed.emit(state, cycle_time_remaining, true)
 	return true
 
 func can_activate_terminal(player: HybridPlayer) -> bool:
-	if state != State.STANDBY or player == null or not is_instance_valid(player) or not player.vitals.is_alive():
+	if cycle_phase != CyclePhase.ACTIVATION or placed_egg_count <= 0 or current_holder_team > 0:
+		return false
+	if player == null or not is_instance_valid(player) or not player.vitals.is_alive():
 		return false
 	return player.global_position.distance_to(get_terminal_global_position()) <= terminal_interact_radius
 
 func activate_terminal(activator_peer: int = 1) -> bool:
-	if not _is_authoritative() or state != State.STANDBY:
+	if not _is_authoritative() or cycle_phase != CyclePhase.ACTIVATION or placed_egg_count <= 0 or current_holder_team > 0:
 		return false
-	state = State.COUNTDOWN_ACTIVE
-	countdown_remaining = tuning.cashout_duration_sec if tuning != null else extraction_duration_sec
 	current_holder_team = session_manager.get_team_id(activator_peer) if session_manager != null else activator_peer
 	_siren_pulse_accum = 0.0
 	ImpactEffect.play_procedural_3d(terminal_node, &"hit_marker", -1.5)
 	if noise_bus != null:
-		var n_rad: float = tuning.cashout_noise_radius if tuning != null else 38.0
-		noise_bus.emit_noise(global_position, n_rad, NoiseEventBus.TIER_COMBAT_LETHAL, activator_peer, &"extraction_beacon")
-	_refresh_visuals(is_egg_in_extraction_zone())
-	terminal_activated.emit(activator_peer, countdown_remaining)
-	extraction_state_changed.emit(state, countdown_remaining, is_egg_in_extraction_zone())
+		var n_rad: float = tuning.terminal_noise_radius if tuning != null else 38.0
+		noise_bus.emit_noise(global_position, n_rad, NoiseEventBus.TIER_COMBAT_LETHAL, activator_peer, &"terminal_activated")
+	_refresh_visuals(true)
+	terminal_activated.emit(activator_peer, cycle_time_remaining)
+	extraction_state_changed.emit(state, cycle_time_remaining, true)
 	return true
+
+func resolve_cycle_payout(is_final_cycle: bool) -> void:
+	if not _is_authoritative():
+		return
+	if current_holder_team > 0 and pot_value > 0.0:
+		var mult: float = (tuning.final_phase_multiplier if tuning != null else 2.0) if is_final_cycle else 1.0
+		var payout: int = int(round(pot_value * mult))
+		if payout > 0:
+			cashout_payout_awarded.emit(current_holder_team, payout)
+	pot_value = 0.0
+	placed_egg_count = 0
+	current_holder_team = -1
+	capture_progress = 0.0
+	capturing_team = -1
+	cycle_phase = CyclePhase.PLACEMENT
+	_refresh_visuals(false)
 
 func _get_all_candidate_eggs() -> Array[GlowingEasterEgg]:
 	var out: Array[GlowingEasterEgg] = []
@@ -436,6 +428,15 @@ func _complete_extraction() -> void:
 	extraction_state_changed.emit(state, 0.0, true)
 
 func _refresh_visuals(egg_present: bool) -> void:
+	if _sky_beam != null and _sky_beam_mat != null:
+		_sky_beam.visible = true
+		var red_sec: float = tuning.red_phase_time_sec if tuning != null else 30.0
+		if cycle_time_remaining <= red_sec:
+			_sky_beam_mat.albedo_color = Color(1.0, 0.22, 0.20, 0.22)
+		elif current_holder_team > 0:
+			_sky_beam_mat.albedo_color = Color(1.0, 0.85, 0.20, 0.18)
+		else:
+			_sky_beam_mat.albedo_color = Color(0.22, 0.95, 0.45, 0.14)
 	match state:
 		State.STANDBY:
 			_sky_beam.visible = false
