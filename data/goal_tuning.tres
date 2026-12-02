@@ -1,0 +1,55 @@
+[gd_resource type="Resource" script_class="GoalTuning" load_steps=2 format=3]
+
+[ext_resource type="Script" path="res://scripts/objectives/goal_tuning.gd" id="1_gt"]
+
+[resource]
+script = ExtResource("1_gt")
+match_duration_sec = 1200.0
+cycle_length_sec = 300.0
+placement_time_sec = 120.0
+activation_time_sec = 180.0
+red_phase_time_sec = 30.0
+final_cycle_start_sec = 900.0
+final_phase_elapsed_sec = 1020.0
+final_phase_multiplier = 2.0
+capture_channel_sec = 5.0
+terminal_noise_radius = 38.0
+terminal_noise_interval_sec = 5.0
+eggs_per_cycle = 4
+white_eggs_per_cycle = 2
+blue_eggs_per_cycle = 1
+gold_eggs_per_cycle = 1
+egg_value_white = 50
+egg_value_blue = 100
+egg_value_gold = 250
+egg_pulse_speed_white = 1.6
+egg_pulse_speed_blue = 3.2
+egg_pulse_speed_gold = 5.6
+gold_risky_spot_weight = 4.0
+gold_normal_spot_weight = 1.0
+egg_heat_start = 100.0
+egg_heat_cap = 100.0
+egg_heat_growth_sec = 0.0
+loose_egg_lifetime_sec = 20.0
+carrier_drone_damage_multiplier = 0.5
+respawn_start_sec = 10.0
+respawn_mid_sec = 15.0
+respawn_cutoff_elapsed_sec = 1020.0
+spawn_protection_sec = 3.0
+spawn_ring_inner_radius = 18.0
+spawn_ring_outer_radius = 26.0
+bounty_share = 0.25
+boss_damage_health_chunk = 50.0
+boss_damage_points_per_chunk = 0
+boss_damage_cap_per_player = 0
+smoke_escape_bonus = 0
+relocation_interval_sec = 300.0
+goal_relocation_times_sec = PackedFloat32Array(300, 600, 900)
+relocation_warning_sec = 30.0
+egg_respawn_delay_sec = 10.0
+cashout_duration_sec = 60.0
+double_jeopardy_timer_sec = 30.0
+deliverer_share = 0.2
+holder_share = 0.8
+cashout_noise_radius = 38.0
+cashout_noise_interval_sec = 5.0
