@@ -15,7 +15,6 @@ signal cashout_payout_awarded(holder_team: int, points: int)
 enum State {
 	STANDBY = 0,
 	COUNTDOWN_ACTIVE = 1,
-	EXTRACTED = 2,
 }
 
 enum CyclePhase {
@@ -60,9 +59,8 @@ var _ui_emit_accum: float = 0.0
 func _ready() -> void:
 	if tuning == null:
 		tuning = load("res://data/goal_tuning.tres") as GoalTuning
-	if tuning != null:
-		extraction_duration_sec = tuning.cashout_duration_sec
-	countdown_remaining = extraction_duration_sec
+	countdown_remaining = tuning.cycle_length_sec if tuning != null else 300.0
+	cycle_time_remaining = countdown_remaining
 	_build_extraction_pad_and_terminal()
 	_refresh_visuals(false)
 
@@ -243,6 +241,7 @@ func activate_terminal(activator_peer: int = 1) -> bool:
 	if not _is_authoritative() or cycle_phase != CyclePhase.ACTIVATION or placed_egg_count <= 0 or current_holder_team > 0:
 		return false
 	current_holder_team = session_manager.get_team_id(activator_peer) if session_manager != null else activator_peer
+	state = State.COUNTDOWN_ACTIVE
 	_siren_pulse_accum = 0.0
 	ImpactEffect.play_procedural_3d(terminal_node, &"hit_marker", -1.5)
 	if noise_bus != null:
@@ -266,6 +265,8 @@ func resolve_cycle_payout(is_final_cycle: bool) -> void:
 	current_holder_team = -1
 	capture_progress = 0.0
 	capturing_team = -1
+	state = State.STANDBY
+	_siren_pulse_accum = 0.0
 	cycle_phase = CyclePhase.PLACEMENT
 	_refresh_visuals(false)
 
@@ -293,18 +294,20 @@ func is_egg_in_extraction_zone() -> bool:
 			return true
 	return false
 
-func update_cycle_phase(cycle_elapsed: float, cycle_rem: float) -> void:
+func _phase_from_remaining(rem: float) -> int:
+	var act: float = tuning.activation_time_sec if tuning != null else 180.0
+	return CyclePhase.ACTIVATION if rem <= act else CyclePhase.PLACEMENT
+
+func update_cycle_phase(_cycle_elapsed: float, cycle_rem: float) -> void:
 	if not _is_authoritative():
 		return
 	cycle_time_remaining = cycle_rem
-	var place_sec: float = tuning.placement_time_sec if tuning != null else 120.0
-	var next_phase: int = CyclePhase.PLACEMENT if cycle_elapsed < place_sec else CyclePhase.ACTIVATION
+	countdown_remaining = cycle_rem
+	var next_phase: int = _phase_from_remaining(cycle_rem)
 	if next_phase != cycle_phase:
 		cycle_phase = next_phase
 		if cycle_phase == CyclePhase.ACTIVATION:
 			ImpactEffect.play_procedural_3d(terminal_node, &"hit_marker", 0.0)
-			if _sky_beam != null:
-				_sky_beam.visible = true
 
 func _is_authoritative() -> bool:
 	return not multiplayer.has_multiplayer_peer() or multiplayer.is_server()
@@ -325,6 +328,8 @@ func apply_replicated_state(
 	pot_value = new_pot_value
 	capture_progress = new_capture_progress
 	capturing_team = new_capturing_team
+	cycle_time_remaining = remaining_sec
+	cycle_phase = _phase_from_remaining(remaining_sec)
 	_refresh_visuals(is_egg_in_extraction_zone())
 	extraction_state_changed.emit(state, countdown_remaining, is_egg_in_extraction_zone())
 
@@ -339,25 +344,14 @@ func _physics_process(delta: float) -> void:
 					egg.loose_timer = 0.0
 
 		if state == State.COUNTDOWN_ACTIVE:
-			countdown_remaining = maxf(0.0, countdown_remaining - delta)
 			_siren_pulse_accum += delta
-			var noise_interval: float = tuning.cashout_noise_interval_sec if tuning != null else 5.0
-			if _siren_pulse_accum >= noise_interval:
+			var interval: float = tuning.terminal_noise_interval_sec if tuning != null else 5.0
+			if _siren_pulse_accum >= interval:
 				_siren_pulse_accum = 0.0
 				if noise_bus != null:
-					var n_rad: float = tuning.cashout_noise_radius if tuning != null else 38.0
-					noise_bus.emit_noise(global_position, n_rad, NoiseEventBus.TIER_MOVEMENT_LOUD, 1, &"extraction_siren")
-
+					var rad: float = tuning.terminal_noise_radius if tuning != null else 38.0
+					noise_bus.emit_noise(global_position, rad, NoiseEventBus.TIER_MOVEMENT_LOUD, 1, &"terminal_siren")
 			_update_capture_channel(delta)
-
-			if countdown_remaining <= 0.0:
-				_complete_extraction()
-				return
-		elif state == State.EXTRACTED:
-			_reset_timer -= delta
-			if _reset_timer <= 0.0:
-				state = State.STANDBY
-				countdown_remaining = tuning.cashout_duration_sec if tuning != null else extraction_duration_sec
 
 	_refresh_visuals(egg_present)
 	_ui_emit_accum += delta
@@ -399,85 +393,45 @@ func _update_capture_channel(delta: float) -> void:
 	capture_progress = 0.0
 	capturing_team = -1
 
-func _complete_extraction() -> void:
-	if not _is_authoritative():
-		return
-	state = State.EXTRACTED
-	countdown_remaining = 0.0
-	_reset_timer = 3.0
-	extracted_count += 1
-	var respawn_delay: float = tuning.egg_respawn_delay_sec if tuning != null else 10.0
-	for egg in _get_all_candidate_eggs():
-		if egg.is_extracted:
-			continue
-		var flat_d: float = Vector2(egg.global_position.x - global_position.x, egg.global_position.z - global_position.z).length()
-		if flat_d <= zone_radius:
-			egg.mark_extracted(respawn_delay)
-	var h_share: float = tuning.holder_share if tuning != null else 0.80
-	var holder_pts: int = int(round(pot_value * h_share))
-	var winner_team: int = current_holder_team
-	pot_value = 0.0
-	current_holder_team = -1
-	capture_progress = 0.0
-	capturing_team = -1
-	if winner_team > 0 and holder_pts > 0:
-		cashout_payout_awarded.emit(winner_team, holder_pts)
-	ImpactEffect.play_procedural_3d(self, &"hit_marker", 0.0)
-	_refresh_visuals(true)
-	extraction_completed.emit()
-	extraction_state_changed.emit(state, 0.0, true)
+func _fmt_time(sec: float) -> String:
+	var s: int = int(ceil(maxf(0.0, sec)))
+	return "%d:%02d" % [s / 60, s % 60]
 
-func _refresh_visuals(egg_present: bool) -> void:
-	if _sky_beam != null and _sky_beam_mat != null:
-		_sky_beam.visible = true
-		var red_sec: float = tuning.red_phase_time_sec if tuning != null else 30.0
-		if cycle_time_remaining <= red_sec:
-			_sky_beam_mat.albedo_color = Color(1.0, 0.22, 0.20, 0.22)
-		elif current_holder_team > 0:
-			_sky_beam_mat.albedo_color = Color(1.0, 0.85, 0.20, 0.18)
-		else:
-			_sky_beam_mat.albedo_color = Color(0.22, 0.95, 0.45, 0.14)
-	match state:
-		State.STANDBY:
-			_sky_beam.visible = false
-			var c_idle := Color(0.22, 0.88, 1.0)
-			_pad_ring_mat.albedo_color = Color(c_idle.r, c_idle.g, c_idle.b, 0.85)
-			_pad_ring_mat.emission = c_idle
-			_terminal_screen_mat.emission = c_idle
-			_terminal_label.text = "[E] ACTIVATE EXTRACTION TERMINAL\n(STARTS 30s COUNTDOWN)"
-			_terminal_label.modulate = Color(0.45, 0.94, 1.0)
-			_zone_banner.text = (
-				"EXTRACTION ZONE [EGG READY — ACTIVATE TERMINAL!]"
-				if egg_present
-				else "EXTRACTION ZONE [STANDBY]"
-			)
-			_zone_banner.modulate = Color(1.0, 0.88, 0.32) if egg_present else Color(0.55, 0.90, 1.0)
-		State.COUNTDOWN_ACTIVE:
-			_sky_beam.visible = true
-			var active_col: Color = Color(1.0, 0.78, 0.22) if egg_present else Color(1.0, 0.36, 0.22)
-			_pad_ring_mat.albedo_color = Color(active_col.r, active_col.g, active_col.b, 0.95)
-			_pad_ring_mat.emission = active_col
-			_terminal_screen_mat.emission = active_col
-			_sky_beam_mat.albedo_color = Color(active_col.r, active_col.g, active_col.b, 0.14)
-			if countdown_remaining > 0.0:
-				_terminal_label.text = "EXTRACTING IN %04.1fs" % countdown_remaining
-			else:
-				_terminal_label.text = "AWAITING EASTER EGG IN ZONE!"
-			_terminal_label.modulate = active_col
-			_zone_banner.text = (
-				"EXTRACTION IN %04.1fs [EGG IN ZONE]" % countdown_remaining
-				if egg_present
-				else "EXTRACTION %04.1fs — BRING EASTER EGG HERE!" % countdown_remaining
-			)
-			_zone_banner.modulate = active_col
-		State.EXTRACTED:
-			_sky_beam.visible = true
-			var win_col := Color(0.28, 1.0, 0.56)
-			_pad_ring_mat.albedo_color = Color(win_col.r, win_col.g, win_col.b, 0.95)
-			_pad_ring_mat.emission = win_col
-			_terminal_screen_mat.emission = win_col
-			_sky_beam_mat.albedo_color = Color(win_col.r, win_col.g, win_col.b, 0.18)
-			_terminal_label.text = "EXTRACTION COMPLETE!"
-			_terminal_label.modulate = win_col
-			_zone_banner.text = "EASTER EGG EXTRACTED!"
-			_zone_banner.modulate = win_col
+func _refresh_visuals(_egg_present: bool) -> void:
+	if _sky_beam == null or _pad_ring_mat == null:
+		return
+	var red_sec: float = tuning.red_phase_time_sec if tuning != null else 30.0
+	var col: Color
+	if cycle_time_remaining <= red_sec:
+		col = Color(1.0, 0.22, 0.20)
+	elif current_holder_team > 0:
+		col = Color(1.0, 0.85, 0.20)
+	else:
+		col = Color(0.22, 0.95, 0.45)
+	_sky_beam.visible = true
+	_sky_beam_mat.albedo_color = Color(col.r, col.g, col.b, 0.20)
+	_pad_ring_mat.albedo_color = Color(col.r, col.g, col.b, 0.90)
+	_pad_ring_mat.emission = col
+	_terminal_screen_mat.emission = col
+	var act_sec: float = tuning.activation_time_sec if tuning != null else 180.0
+	var until_activation: float = maxf(0.0, cycle_time_remaining - act_sec)
+	var label: String
+	var banner: String
+	if cycle_phase == CyclePhase.PLACEMENT:
+		label = "PLACE EGGS [E] | ACTIVATION IN " + _fmt_time(until_activation)
+		banner = "TERMINAL | POT %d | PLACEMENT" % int(round(pot_value))
+	elif current_holder_team > 0:
+		label = "OWNER: TEAM %d | %s LEFT" % [current_holder_team, _fmt_time(cycle_time_remaining)]
+		banner = "TERMINAL ACTIVE | POT %d | HOLD IT" % int(round(pot_value))
+	elif pot_value > 0.0:
+		label = "[E] ACTIVATE TERMINAL | %s LEFT" % _fmt_time(cycle_time_remaining)
+		banner = "TERMINAL OPEN | POT %d" % int(round(pot_value))
+	else:
+		label = "NO EGGS PLACED | %s LEFT" % _fmt_time(cycle_time_remaining)
+		banner = "TERMINAL EMPTY"
+	if capturing_team > 0:
+		banner += " | STEAL %d%%" % int(round(capture_progress * 100.0))
+	_terminal_label.text = label
+	_terminal_label.modulate = col
+	_zone_banner.text = banner
+	_zone_banner.modulate = col
