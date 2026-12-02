@@ -1079,8 +1079,21 @@ func _setup_combat_and_network() -> void:
 		extraction_zone.session_manager = session_manager
 		extraction_zone.deliverer_bonus_awarded.connect(session_manager.award_points)
 		extraction_zone.cashout_payout_awarded.connect(session_manager.award_points)
+	if goal_manager != null:
+		goal_manager.session_manager = session_manager
+		goal_manager.setup_eggs(easter_eggs, _hidden_egg_spots, _compute_risky_spots())
 	session_manager.local_player_spawned.connect(_on_local_player_spawned)
 	session_manager.session_status_changed.connect(_on_session_status_changed)
+
+func _compute_risky_spots() -> Array[Vector3]:
+	var anchors: Array[Vector3] = [Vector3(-5.0, 0.25, -8.4), Vector3(24.0, 0.25, -27.0), Vector3(33.0, 0.25, -39.0)]
+	var out: Array[Vector3] = []
+	for s in _hidden_egg_spots:
+		for a in anchors:
+			if Vector2(s.x - a.x, s.z - a.z).length() <= 14.0:
+				out.append(s)
+				break
+	return out
 
 func _setup_ui_layers() -> void:
 	hud = PLAYTEST_HUD.new()

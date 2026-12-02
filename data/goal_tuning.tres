@@ -27,6 +27,7 @@ egg_pulse_speed_blue = 3.2
 egg_pulse_speed_gold = 5.6
 gold_risky_spot_weight = 4.0
 gold_normal_spot_weight = 1.0
+final_cycle_egg_radius = 30.0
 egg_heat_start = 100.0
 egg_heat_cap = 100.0
 egg_heat_growth_sec = 0.0

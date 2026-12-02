@@ -362,6 +362,15 @@ func replicate_terminal_state(
 		)
 
 @rpc("authority", "call_remote", "reliable")
+func replicate_egg_spawn(target_egg_id: int, spot: Vector3, tier: int) -> void:
+	var egg := _find_arena_egg(target_egg_id)
+	if egg == null:
+		return
+	egg.home_spawn_position = spot
+	egg.set_egg_tier(tier)
+	egg.reset_to_shrine()
+
+@rpc("authority", "call_remote", "reliable")
 func replicate_egg_extracted(target_egg_id: int, extracted: bool, heat_val: float) -> void:
 	var egg := _find_arena_egg(target_egg_id)
 	if egg == null:

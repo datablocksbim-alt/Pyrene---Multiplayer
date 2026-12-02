@@ -30,6 +30,7 @@ extends Resource
 @export var egg_pulse_speed_gold: float = 5.6
 @export var gold_risky_spot_weight: float = 4.0
 @export var gold_normal_spot_weight: float = 1.0
+@export var final_cycle_egg_radius: float = 30.0
 @export var egg_heat_start: float = 100.0
 @export var egg_heat_cap: float = 100.0
 @export var egg_heat_growth_sec: float = 0.0

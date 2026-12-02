@@ -14,7 +14,11 @@ const GOAL_NAMES: Array[String] = ["GOAL A", "GOAL B", "GOAL C", "GOAL D", "GOAL
 
 var extraction_zone: ExtractionZoneController = null
 var shrinking_zone: ShrinkingZoneController = null
+var session_manager: MatchSessionManager = null
 var goal_markers: Array[Marker3D] = []
+var egg_nodes: Array[GlowingEasterEgg] = []
+var egg_spots: Array[Vector3] = []
+var risky_spots: Array[Vector3] = []
 
 var active_goal_index: int = 0
 var current_cycle_index: int = 0
@@ -27,6 +31,7 @@ var is_final_phase: bool = false
 
 var _elapsed_sec: float = 0.0
 var _cycle_sequence: Array[int] = []
+var _is_final_cycle_flag: bool = false
 var _goal_locked: bool = false
 var _warning_beacon: Node3D = null
 var _warning_label: Label3D = null
@@ -81,12 +86,82 @@ func setup(p_zone: ExtractionZoneController, p_shrink: ShrinkingZoneController, 
 		active_goal_index = _cycle_sequence[0]
 		extraction_zone.global_position = goal_markers[active_goal_index].global_position
 
+func is_final_cycle() -> bool:
+	return _is_final_cycle_flag
+
+func setup_eggs(p_eggs: Array[GlowingEasterEgg], p_spots: Array[Vector3], p_risky: Array[Vector3]) -> void:
+	egg_nodes = p_eggs
+	egg_spots = p_spots
+	risky_spots = p_risky
+	spawn_eggs_for_cycle()
+
+func _eligible_egg_spots() -> Array[Vector3]:
+	var out: Array[Vector3] = []
+	var restrict: bool = is_final_cycle()
+	var center: Vector3 = get_active_goal_position()
+	for s in egg_spots:
+		if restrict and Vector2(s.x - center.x, s.z - center.z).length() > tuning.final_cycle_egg_radius:
+			continue
+		out.append(s)
+	return out if not out.is_empty() else egg_spots.duplicate()
+
+func _pick_spot_index(spots: Array[Vector3], tier: int) -> int:
+	if tier != GlowingEasterEgg.EggTier.GOLD:
+		return 0
+	var weights: Array[float] = []
+	var total: float = 0.0
+	for s in spots:
+		var w: float = tuning.gold_risky_spot_weight if risky_spots.has(s) else tuning.gold_normal_spot_weight
+		weights.append(w)
+		total += w
+	var roll: float = randf() * total
+	for i in range(spots.size()):
+		roll -= weights[i]
+		if roll <= 0.0:
+			return i
+	return spots.size() - 1
+
+func spawn_eggs_for_cycle() -> void:
+	if multiplayer.has_multiplayer_peer() and not multiplayer.is_server():
+		return
+	if tuning == null or egg_nodes.is_empty() or egg_spots.is_empty():
+		return
+	var tiers: Array[int] = []
+	for i in range(tuning.white_eggs_per_cycle):
+		tiers.append(GlowingEasterEgg.EggTier.WHITE)
+	for i in range(tuning.blue_eggs_per_cycle):
+		tiers.append(GlowingEasterEgg.EggTier.BLUE)
+	for i in range(tuning.gold_eggs_per_cycle):
+		tiers.append(GlowingEasterEgg.EggTier.GOLD)
+	var spots: Array[Vector3] = _eligible_egg_spots()
+	spots.shuffle()
+	var egg_i: int = 0
+	for tier in tiers:
+		if egg_i >= egg_nodes.size() or spots.is_empty():
+			break
+		var spot: Vector3 = spots.pop_at(_pick_spot_index(spots, tier))
+		var egg: GlowingEasterEgg = egg_nodes[egg_i]
+		egg_i += 1
+		egg.home_spawn_position = spot
+		egg.set_egg_tier(tier)
+		egg.reset_to_shrine()
+		if session_manager != null and multiplayer.has_multiplayer_peer():
+			session_manager.replicate_egg_spawn.rpc(egg.egg_id, spot, tier)
+	while egg_i < egg_nodes.size():
+		egg_nodes[egg_i].mark_placed()
+		if session_manager != null and multiplayer.has_multiplayer_peer():
+			session_manager.replicate_egg_extracted.rpc(egg_nodes[egg_i].egg_id, true, 0.0)
+		egg_i += 1
+
+func _terminal_name(cycle_idx: int) -> String:
+	var total: int = int(round(tuning.match_duration_sec / maxf(tuning.cycle_length_sec, 1.0))) if tuning != null else 4
+	return "FINAL TERMINAL" if cycle_idx >= total - 1 else "TERMINAL %d" % (cycle_idx + 1)
+
 func get_active_goal_name() -> String:
-	return GOAL_NAMES[clampi(active_goal_index, 0, GOAL_NAMES.size() - 1)]
+	return _terminal_name(current_cycle_index)
 
 func get_next_goal_name() -> String:
-	var idx: int = clampi(warning_target_index, 0, GOAL_NAMES.size() - 1)
-	return GOAL_NAMES[idx]
+	return _terminal_name(current_cycle_index + 1)
 
 func get_active_goal_position() -> Vector3:
 	if extraction_zone != null:
@@ -112,7 +187,9 @@ func update_match_elapsed(elapsed_sec: float) -> void:
 		if extraction_zone != null and extraction_zone.has_method("resolve_cycle_payout"):
 			extraction_zone.resolve_cycle_payout(current_cycle_index == _cycle_sequence.size() - 1)
 		current_cycle_index = target_cycle
+		_is_final_cycle_flag = current_cycle_index >= _cycle_sequence.size() - 1
 		_relocate_to(_cycle_sequence[current_cycle_index])
+		spawn_eggs_for_cycle()
 
 	if extraction_zone != null and extraction_zone.has_method("update_cycle_phase"):
 		extraction_zone.update_cycle_phase(cycle_elapsed_sec, cycle_remaining_sec)
