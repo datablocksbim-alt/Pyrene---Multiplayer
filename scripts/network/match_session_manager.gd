@@ -11,10 +11,11 @@ signal local_player_spawned(player: HybridPlayer)
 const DEFAULT_PORT: int = 7777
 const MAX_CLIENTS: int = 3
 const SYNC_INTERVAL: float = 0.05 # 20 Hz actor state replication
+const MAX_EGG_DROP_DISTANCE: float = 2.0
 const SPAWN_POINTS: Array[Vector3] = [
-	Vector3(0.0, 0.35, 2.2),
-	Vector3(2.6, 0.35, 2.2),
-	Vector3(-2.6, 0.35, 2.2),
+	Vector3(0.0, 0.35, 13.5),
+	Vector3(2.4, 0.35, 13.5),
+	Vector3(-2.4, 0.35, 13.5),
 ]
 
 var arena_root: Node3D
@@ -27,6 +28,9 @@ var noise_bus: NoiseEventBus
 
 ## peer_id (int) -> HybridPlayer
 var players: Dictionary = {}
+## team_id (int) -> int
+var team_scores: Dictionary = {}
+var goal_tuning: GoalTuning = preload("res://data/goal_tuning.tres")
 var _throwable_seq: int = 0
 var _sync_accum: float = 0.0
 var _player_script: Script = preload("res://scripts/player/hybrid_player.gd")
@@ -111,6 +115,83 @@ func join_match(address: String = "127.0.0.1", port: int = DEFAULT_PORT) -> Erro
 func get_player(peer_id: int) -> HybridPlayer:
 	return players.get(peer_id, null) as HybridPlayer
 
+func get_team_id(peer_id: int) -> int:
+	# Step 0: each peer is its own team until a team system is added.
+	return peer_id
+
+func get_team_score(team_id: int) -> int:
+	return int(team_scores.get(team_id, 0))
+
+func get_respawn_delay_sec() -> float:
+	if goal_tuning == null:
+		return 10.0
+	var elapsed: float = 0.0
+	if arena_root != null and "_remaining_sec" in arena_root:
+		elapsed = maxf(0.0, goal_tuning.match_duration_sec - float(arena_root.get("_remaining_sec")))
+	if elapsed >= goal_tuning.respawn_cutoff_elapsed_sec:
+		return -1.0
+	var mid_t: float = maxf(goal_tuning.match_duration_sec * 0.5, 1.0)
+	var t: float = clampf(elapsed / mid_t, 0.0, 1.0)
+	return lerpf(goal_tuning.respawn_start_sec, goal_tuning.respawn_mid_sec, t)
+
+func get_ring_spawn_position(for_peer_id: int) -> Vector3:
+	var center: Vector3 = Vector3(0.0, 0.35, 17.0)
+	if arena_root != null:
+		var gm := arena_root.get_node_or_null("GoalManager") as GoalManager
+		if gm != null:
+			center = gm.get_active_goal_position()
+	var inner_r: float = goal_tuning.spawn_ring_inner_radius if goal_tuning != null else 18.0
+	var outer_r: float = goal_tuning.spawn_ring_outer_radius if goal_tuning != null else 26.0
+	var my_team: int = get_team_id(for_peer_id)
+	var best_pos: Vector3 = center + Vector3(outer_r, 0.35, 0.0)
+	var best_min_enemy_dist: float = -1.0
+	for i in range(12):
+		var ang: float = (TAU * float(i)) / 12.0
+		var r: float = lerpf(inner_r, outer_r, 0.5)
+		var cand := Vector3(
+			clampf(center.x + cos(ang) * r, -48.0, 48.0),
+			0.40,
+			clampf(center.z + sin(ang) * r, -48.0, 48.0)
+		)
+		var min_d: float = 9999.0
+		for pid in players:
+			var op := players[pid] as HybridPlayer
+			if op != null and is_instance_valid(op) and op.vitals.is_alive() and get_team_id(int(pid)) != my_team:
+				min_d = minf(min_d, cand.distance_to(op.global_position))
+		if min_d > best_min_enemy_dist:
+			best_min_enemy_dist = min_d
+			best_pos = cand
+	return best_pos
+
+func check_last_team_standing() -> void:
+	if not _is_authoritative() or players.size() <= 1:
+		return
+	var alive_teams: Dictionary = {}
+	for pid in players:
+		var p := players[pid] as HybridPlayer
+		if p != null and is_instance_valid(p) and p.vitals.is_alive():
+			alive_teams[get_team_id(int(pid))] = true
+	if alive_teams.size() <= 1 and arena_root != null and arena_root.has_method("_end_match"):
+		arena_root.call("_end_match")
+
+func award_points(team_id: int, points: int) -> void:
+	if not _is_authoritative() or team_id <= 0 or points <= 0:
+		return
+	team_scores[team_id] = get_team_score(team_id) + points
+	if _has_remote_peers():
+		replicate_scores.rpc(team_scores)
+
+func notify_carrier_killed(victim_peer: int, attacker_peer: int, egg_heat: float) -> void:
+	if not _is_authoritative() or attacker_peer <= 0:
+		return
+	var victim_team: int = get_team_id(victim_peer)
+	var attacker_team: int = get_team_id(attacker_peer)
+	if victim_team == attacker_team:
+		return
+	var share: float = goal_tuning.bounty_share if goal_tuning != null else 0.25
+	var bounty: int = int(round(egg_heat * share))
+	award_points(attacker_team, bounty)
+
 func get_local_player() -> HybridPlayer:
 	var local_id: int = multiplayer.get_unique_id() if multiplayer.has_multiplayer_peer() else 1
 	return get_player(local_id)
@@ -147,36 +228,51 @@ func submit_local_throw(
 func submit_egg_pickup(combatant: HybridPlayer, egg: GlowingEasterEgg) -> void:
 	if _is_authoritative():
 		_handle_egg_pickup_on_server(combatant.peer_id, egg)
-	else:
-		request_egg_pickup.rpc_id(1)
+	elif egg != null:
+		request_egg_pickup.rpc_id(1, egg.egg_id)
 
 func submit_egg_drop(combatant: HybridPlayer, egg: GlowingEasterEgg, drop_pos: Vector3) -> void:
 	if _is_authoritative():
 		_handle_egg_drop_on_server(combatant.peer_id, egg, drop_pos)
-	else:
-		request_egg_drop.rpc_id(1, drop_pos)
+	elif egg != null:
+		request_egg_drop.rpc_id(1, egg.egg_id, drop_pos)
 
 func submit_terminal_activate(combatant: HybridPlayer, zone: ExtractionZoneController) -> void:
 	if _is_authoritative():
 		if zone != null and zone.activate_terminal(combatant.peer_id) and _has_remote_peers():
-			replicate_terminal_state.rpc(zone.state, zone.countdown_remaining)
+			replicate_terminal_state.rpc(
+				zone.state, zone.countdown_remaining, zone.extracted_count,
+				zone.current_holder_team, zone.pot_value, zone.capture_progress, zone.capturing_team
+			)
 	else:
 		request_terminal_activate.rpc_id(1)
 
+func submit_egg_deliver(combatant: HybridPlayer, egg: GlowingEasterEgg, zone: ExtractionZoneController) -> void:
+	if _is_authoritative():
+		if zone != null and zone.deliver_egg(combatant) and _has_remote_peers():
+			if egg != null:
+				replicate_egg_extracted.rpc(egg.egg_id, true, egg.current_heat_value)
+			replicate_terminal_state.rpc(
+				zone.state, zone.countdown_remaining, zone.extracted_count,
+				zone.current_holder_team, zone.pot_value, zone.capture_progress, zone.capturing_team
+			)
+	elif egg != null:
+		request_egg_deliver.rpc_id(1, egg.egg_id)
+
 @rpc("any_peer", "call_remote", "reliable")
-func request_egg_pickup() -> void:
+func request_egg_pickup(target_egg_id: int = 0) -> void:
 	if not multiplayer.is_server():
 		return
 	var sender: int = multiplayer.get_remote_sender_id()
-	var egg := _find_arena_egg()
+	var egg := _find_arena_egg(target_egg_id)
 	_handle_egg_pickup_on_server(sender, egg)
 
 @rpc("any_peer", "call_remote", "reliable")
-func request_egg_drop(drop_pos: Vector3) -> void:
+func request_egg_drop(target_egg_id: int, drop_pos: Vector3) -> void:
 	if not multiplayer.is_server():
 		return
 	var sender: int = multiplayer.get_remote_sender_id()
-	var egg := _find_arena_egg()
+	var egg := _find_arena_egg(target_egg_id)
 	_handle_egg_drop_on_server(sender, egg, drop_pos)
 
 @rpc("any_peer", "call_remote", "reliable")
@@ -188,7 +284,27 @@ func request_terminal_activate() -> void:
 	var zone := _find_arena_extraction_zone()
 	if p != null and zone != null and zone.can_activate_terminal(p):
 		if zone.activate_terminal(sender) and _has_remote_peers():
-			replicate_terminal_state.rpc(zone.state, zone.countdown_remaining)
+			replicate_terminal_state.rpc(
+				zone.state, zone.countdown_remaining, zone.extracted_count,
+				zone.current_holder_team, zone.pot_value, zone.capture_progress, zone.capturing_team
+			)
+
+@rpc("any_peer", "call_remote", "reliable")
+func request_egg_deliver(target_egg_id: int) -> void:
+	if not multiplayer.is_server():
+		return
+	var sender: int = multiplayer.get_remote_sender_id()
+	var p: HybridPlayer = get_player(sender)
+	var egg := _find_arena_egg(target_egg_id)
+	var zone := _find_arena_extraction_zone()
+	if p == null or egg == null or zone == null or egg.carrier != p:
+		return
+	if zone.deliver_egg(p) and _has_remote_peers():
+		replicate_egg_extracted.rpc(egg.egg_id, true, egg.current_heat_value)
+		replicate_terminal_state.rpc(
+			zone.state, zone.countdown_remaining, zone.extracted_count,
+			zone.current_holder_team, zone.pot_value, zone.capture_progress, zone.capturing_team
+		)
 
 func _handle_egg_pickup_on_server(peer_id: int, egg: GlowingEasterEgg) -> void:
 	var p: HybridPlayer = get_player(peer_id)
@@ -197,27 +313,30 @@ func _handle_egg_pickup_on_server(peer_id: int, egg: GlowingEasterEgg) -> void:
 	if egg.attach_to_carrier(p):
 		p.carried_egg = egg
 		if _has_remote_peers():
-			replicate_egg_state.rpc(peer_id, egg.global_position)
+			replicate_egg_state.rpc(egg.egg_id, peer_id, egg.global_position)
 
 func _handle_egg_drop_on_server(peer_id: int, egg: GlowingEasterEgg, drop_pos: Vector3) -> void:
 	if egg == null:
 		return
 	var p: HybridPlayer = get_player(peer_id)
-	if p != null:
-		p.clear_carried_egg_reference()
-	egg.drop_to_ground(drop_pos)
+	if p == null or egg.carrier != p:
+		return
+	var clamped_pos: Vector3 = drop_pos
+	var offset: Vector3 = drop_pos - p.global_position
+	if offset.length() > MAX_EGG_DROP_DISTANCE:
+		clamped_pos = p.global_position + offset.normalized() * MAX_EGG_DROP_DISTANCE
+	p.clear_carried_egg_reference()
+	egg.drop_to_ground(clamped_pos)
 	if _has_remote_peers():
-		replicate_egg_state.rpc(-1, egg.global_position)
+		replicate_egg_state.rpc(egg.egg_id, -1, egg.global_position)
 
 @rpc("authority", "call_remote", "reliable")
-func replicate_egg_state(carrier_peer: int, world_pos: Vector3) -> void:
-	var egg := _find_arena_egg()
+func replicate_egg_state(target_egg_id: int, carrier_peer: int, world_pos: Vector3) -> void:
+	var egg := _find_arena_egg(target_egg_id)
 	if egg == null:
 		return
-	for pid: int in players:
-		var pl := players[pid] as HybridPlayer
-		if pl != null:
-			pl.clear_carried_egg_reference()
+	if egg.carrier != null and is_instance_valid(egg.carrier):
+		egg.carrier.clear_carried_egg_reference()
 	if carrier_peer > 0:
 		var cp: HybridPlayer = get_player(carrier_peer)
 		if cp != null and egg.attach_to_carrier(cp):
@@ -226,18 +345,68 @@ func replicate_egg_state(carrier_peer: int, world_pos: Vector3) -> void:
 		egg.drop_to_ground(world_pos)
 
 @rpc("authority", "call_remote", "reliable")
-func replicate_terminal_state(new_state: int, remaining_sec: float) -> void:
+func replicate_terminal_state(
+	new_state: int,
+	remaining_sec: float,
+	new_extracted_count: int = 0,
+	new_holder_team: int = -1,
+	new_pot_value: float = 0.0,
+	new_capture_progress: float = 0.0,
+	new_capturing_team: int = -1
+) -> void:
 	var zone := _find_arena_extraction_zone()
 	if zone != null:
-		zone.state = new_state
-		zone.countdown_remaining = remaining_sec
+		zone.apply_replicated_state(
+			new_state, remaining_sec, new_extracted_count,
+			new_holder_team, new_pot_value, new_capture_progress, new_capturing_team
+		)
 
-func _find_arena_egg() -> GlowingEasterEgg:
+@rpc("authority", "call_remote", "reliable")
+func replicate_egg_extracted(target_egg_id: int, extracted: bool, heat_val: float) -> void:
+	var egg := _find_arena_egg(target_egg_id)
+	if egg == null:
+		return
+	egg.current_heat_value = heat_val
+	if extracted:
+		egg.mark_placed()
+	else:
+		egg.reset_to_shrine()
+
+@rpc("authority", "call_remote", "unreliable_ordered")
+func replicate_goal_state(
+	idx: int,
+	goal_pos: Vector3,
+	warn_active: bool,
+	warn_idx: int,
+	warn_pos: Vector3,
+	warn_sec: float,
+	final_phase: bool
+) -> void:
+	if arena_root == null or multiplayer.is_server():
+		return
+	var gm := arena_root.get_node_or_null("GoalManager") as GoalManager
+	if gm != null:
+		gm.apply_replicated_goal_state(idx, goal_pos, warn_active, warn_idx, warn_pos, warn_sec, final_phase)
+
+@rpc("authority", "call_remote", "reliable")
+func replicate_scores(new_scores: Dictionary) -> void:
+	if multiplayer.is_server():
+		return
+	team_scores = new_scores.duplicate()
+
+@rpc("authority", "call_remote", "reliable")
+func broadcast_match_ended(winner_text: String, scores_text: String) -> void:
+	if arena_root != null and not multiplayer.is_server() and arena_root.has_method("apply_replicated_match_end"):
+		arena_root.call("apply_replicated_match_end", winner_text, scores_text)
+
+func _find_arena_egg(target_egg_id: int = -1) -> GlowingEasterEgg:
 	if arena_root == null:
 		return null
 	for n in arena_root.get_tree().get_nodes_in_group(&"easter_egg"):
 		if n is GlowingEasterEgg:
-			return n as GlowingEasterEgg
+			var ge := n as GlowingEasterEgg
+			if target_egg_id < 0 or ge.egg_id == target_egg_id:
+				return ge
 	return null
 
 func _find_arena_extraction_zone() -> ExtractionZoneController:
@@ -458,6 +627,16 @@ func replicate_voxel_impact(
 	if voxel_adapter != null:
 		voxel_adapter.apply_replicated_impact(target_pos, hit_normal, impulse, energy)
 
+func broadcast_boss_carve_cylinder(center: Vector3, radius: float, height: float, max_voxels: int, launch_speed: float) -> void:
+	if _is_authoritative() and _has_remote_peers():
+		replicate_boss_carve_cylinder.rpc(center, radius, height, max_voxels, launch_speed)
+
+@rpc("authority", "call_remote", "reliable")
+func replicate_boss_carve_cylinder(center: Vector3, radius: float, height: float, max_voxels: int, launch_speed: float) -> void:
+	if multiplayer.is_server() or voxel_adapter == null:
+		return
+	voxel_adapter.carve_cylinder(center, radius, height, 0.05, null, max_voxels, launch_speed)
+
 @rpc("authority", "call_remote", "reliable")
 func replicate_throw_spawn(
 	thrower_id: int,
@@ -487,6 +666,26 @@ func _physics_process(delta: float) -> void:
 	if multiplayer.is_server():
 		if arena_root != null and "_remaining_sec" in arena_root:
 			broadcast_match_clock.rpc(float(arena_root.get("_remaining_sec")))
+		var zone := _find_arena_extraction_zone()
+		if zone != null:
+			replicate_terminal_state.rpc(
+				zone.state, zone.countdown_remaining, zone.extracted_count,
+				zone.current_holder_team, zone.pot_value, zone.capture_progress, zone.capturing_team
+			)
+		if arena_root != null:
+			var gm := arena_root.get_node_or_null("GoalManager") as GoalManager
+			if gm != null:
+				var w_pos: Vector3 = gm.goal_markers[gm.warning_target_index].global_position if (gm.warning_active and gm.warning_target_index >= 0 and gm.warning_target_index < gm.goal_markers.size()) else Vector3.ZERO
+				replicate_goal_state.rpc(
+					gm.active_goal_index, gm.get_active_goal_position(),
+					gm.warning_active, gm.warning_target_index, w_pos,
+					gm.seconds_until_relocation, gm.is_final_phase
+				)
+			for n in arena_root.get_tree().get_nodes_in_group(&"easter_egg"):
+				if n is GlowingEasterEgg:
+					var ge := n as GlowingEasterEgg
+					if not ge.is_extracted and ge.carrier != null:
+						replicate_egg_heat.rpc(ge.egg_id, ge.current_heat_value)
 		for pid: int in players:
 			var p := players[pid] as HybridPlayer
 			if p == null:
@@ -532,6 +731,14 @@ func report_client_kinematics(
 	# Plausibility clamp on movement step
 	if pos.distance_to(p.global_position) <= 12.0:
 		p.apply_remote_snapshot(pos, vel, yaw, pitch, flags)
+
+@rpc("authority", "call_remote", "unreliable_ordered")
+func replicate_egg_heat(target_egg_id: int, heat_val: float) -> void:
+	if multiplayer.is_server():
+		return
+	var egg := _find_arena_egg(target_egg_id)
+	if egg != null:
+		egg.current_heat_value = heat_val
 
 @rpc("authority", "call_remote", "unreliable_ordered")
 func broadcast_match_clock(remaining_sec: float) -> void:

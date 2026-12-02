@@ -211,6 +211,16 @@ func drop_to_ground(drop_world_pos: Vector3) -> void:
 	ImpactEffect.play_procedural_3d(self, &"stone", -4.0)
 	dropped.emit(resolved_pos)
 
+func mark_placed() -> void:
+	if carrier != null and is_instance_valid(carrier):
+		carrier.clear_carried_egg_reference()
+	carrier = null
+	_is_loose_on_ground = false
+	loose_timer = 0.0
+	is_extracted = true
+	visible = false
+	_respawn_cooldown = 0.0
+
 func mark_extracted(respawn_delay_sec: float = -1.0) -> void:
 	if carrier != null and is_instance_valid(carrier):
 		carrier.clear_carried_egg_reference()
@@ -233,8 +243,7 @@ func reset_to_shrine() -> void:
 	loose_timer = 0.0
 	_respawn_cooldown = 0.0
 	is_extracted = false
-	if tuning != null:
-		current_heat_value = tuning.egg_heat_start
+	set_egg_tier(egg_tier)
 	visible = true
 	position = home_spawn_position
 	rotation = Vector3.ZERO

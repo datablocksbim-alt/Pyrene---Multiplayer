@@ -224,7 +224,7 @@ func deliver_egg(player: HybridPlayer) -> bool:
 	var egg: GlowingEasterEgg = player.carried_egg
 	if egg == null or not is_instance_valid(egg):
 		return false
-	egg.mark_extracted(-1.0)
+	egg.mark_placed()
 	pot_value += egg.current_heat_value
 	placed_egg_count += 1
 	ImpactEffect.play_procedural_3d(terminal_node, &"hit_marker", -1.5)
