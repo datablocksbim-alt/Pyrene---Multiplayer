@@ -1230,11 +1230,11 @@ func _process(delta: float) -> void:
 					goal_manager.seconds_until_relocation,
 					goal_manager.warning_active,
 					goal_manager.get_next_goal_name(),
-					goal_manager.is_final_phase,
+					goal_manager.is_final_cycle(),
 					extraction_zone.current_holder_team,
 					extraction_zone.pot_value,
-					extraction_zone.countdown_remaining,
-					extraction_zone.state,
+					extraction_zone.cycle_time_remaining,
+					extraction_zone.cycle_phase,
 					session_manager.team_scores if session_manager != null else {}
 				)
 

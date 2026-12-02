@@ -56,6 +56,8 @@ var _compass_label: Label
 var _timer_label: Label
 var _swarm_alert_label: Label
 var _objective_label: Label
+var _goal_status_label: Label
+var _scoreboard_label: Label
 var _session_label: Label
 
 var _callsign_label: Label
@@ -75,6 +77,9 @@ var _prompt_label: Label
 var _smoke_los_badge: Label
 var _zone_warning_badge: Label
 var _zone_vignette: ColorRect
+var _match_end_panel: PanelContainer
+var _match_end_winner_label: Label
+var _match_end_scores_label: Label
 var _custom_prompt: String = ""
 var _current_spread: float = 6.0
 
@@ -139,6 +144,24 @@ func _ready() -> void:
 	_zone_warning_badge.position = Vector2(-230, -76)
 	root.add_child(_zone_warning_badge)
 
+	_match_end_panel = PanelContainer.new()
+	_match_end_panel.set_anchors_preset(Control.PRESET_CENTER)
+	_match_end_panel.custom_minimum_size = Vector2(440, 220)
+	_match_end_panel.position = Vector2(-220, -110)
+	_match_end_panel.visible = false
+	_match_end_panel.add_theme_stylebox_override("panel", _make_card_style())
+	var me_vbox := VBoxContainer.new()
+	me_vbox.alignment = BoxContainer.ALIGNMENT_CENTER
+	me_vbox.add_theme_constant_override("separation", 12)
+	_match_end_winner_label = _make_label("MATCH COMPLETE", 24, Color(1.0, 0.86, 0.32))
+	_match_end_winner_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	_match_end_scores_label = _make_label("", 16, Color(0.92, 0.96, 1.0))
+	_match_end_scores_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	me_vbox.add_child(_match_end_winner_label)
+	me_vbox.add_child(_match_end_scores_label)
+	_match_end_panel.add_child(me_vbox)
+	root.add_child(_match_end_panel)
+
 	# 2. Top-Center Minimal Compass, Timer, Swarm Alert & Extraction Objective
 	var top_box := VBoxContainer.new()
 	top_box.set_anchors_preset(Control.PRESET_CENTER_TOP)
@@ -159,9 +182,20 @@ func _ready() -> void:
 	_swarm_alert_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
 	top_box.add_child(_swarm_alert_label)
 
-	_objective_label = _make_label("OBJECTIVE: CARRY GLOWING EASTER EGG TO EXTRACTION ZONE", 13, Color(1.0, 0.86, 0.36, 0.96))
+	_objective_label = _make_label("OBJECTIVE: CARRY GLOWING EASTER EGG TO ACTIVE GOAL", 13, Color(1.0, 0.86, 0.36, 0.96))
 	_objective_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
 	top_box.add_child(_objective_label)
+
+	_goal_status_label = _make_label("GOAL A  |  NEXT RELOCATION IN 05:00", 12, Color(0.75, 0.92, 1.0, 0.92))
+	_goal_status_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	top_box.add_child(_goal_status_label)
+
+	_scoreboard_label = _make_label("SCORES: --", 13, Color(0.95, 0.96, 1.0, 0.92))
+	_scoreboard_label.set_anchors_preset(Control.PRESET_TOP_RIGHT)
+	_scoreboard_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_RIGHT
+	_scoreboard_label.size = Vector2(320, 48)
+	_scoreboard_label.position = Vector2(-338, 12)
+	root.add_child(_scoreboard_label)
 
 	_session_label = _make_label("SOLO / READY TO HOST  [ESC: MP MENU]", 12, Color(0.78, 0.86, 0.92, 0.78))
 	_session_label.position = Vector2(18, 12)
@@ -358,31 +392,71 @@ func set_objective_and_extraction_state(
 	carrying_egg: bool,
 	egg_in_zone: bool,
 	extract_state: int,
-	extract_sec_left: float
+	extract_sec_left: float,
+	secured_eggs: int = 0,
+	total_eggs: int = 5
 ) -> void:
 	if _objective_label == null:
 		return
 	var col := Color(1.0, 0.86, 0.36)
-	var txt: String = "OBJECTIVE: RETRIEVE GLOWING EASTER EGG [E] -> EXTRACTION ZONE"
+	var prog_tag: String = "[%d/%d SECURED]" % [secured_eggs, maxi(1, total_eggs)]
+	var txt: String = "HIDDEN EASTER EGGS %s  |  SEARCH ZONE 1 (MARKET) & ZONE 2 (GARRISON) -> EXTRACTION PAD" % prog_tag
 	if extract_state == 2:
 		col = Color(0.30, 1.0, 0.58)
-		txt = ">> EXTRACTION COMPLETE! GLOWING EASTER EGG SECURED! <<"
+		txt = ">> EXTRACTION COMPLETE! %s — TERMINAL RESETTING FOR REMAINING EGGS <<" % prog_tag
 	elif extract_state == 1:
 		if egg_in_zone:
 			col = Color(1.0, 0.82, 0.24)
-			txt = "EXTRACTION COUNTDOWN: %04.1fs  |  EGG IN ZONE — DEFEND PAD!" % extract_sec_left
+			txt = "EXTRACTION COUNTDOWN: %04.1fs  |  EGG IN ZONE — DEFEND PAD! %s" % [extract_sec_left, prog_tag]
 		else:
 			col = Color(1.0, 0.38, 0.24)
-			txt = "EXTRACTION: %04.1fs  |  BRING GLOWING EASTER EGG INTO ZONE!" % extract_sec_left
+			txt = "EXTRACTION: %04.1fs  |  BRING A GLOWING EASTER EGG INTO ZONE! %s" % [extract_sec_left, prog_tag]
 	elif egg_in_zone:
 		col = Color(0.45, 0.96, 1.0)
-		txt = "EASTER EGG AT PAD  |  PRESS [E] ON TERMINAL FOR 30s EXTRACTION"
+		txt = "EASTER EGG AT PAD %s  |  PRESS [E] ON TERMINAL FOR 30s EXTRACTION" % prog_tag
 	elif carrying_egg:
 		col = Color(1.0, 0.90, 0.42)
-		txt = "CARRYING HEAVY EASTER EGG (WALK ONLY)  |  [X] DROP  |  GO TO EXTRACTION PAD"
+		txt = "CARRYING HEAVY EASTER EGG (WALK ONLY) %s  |  [X] DROP  |  GO TO ZONE 2 EXTRACTION PAD" % prog_tag
 
 	_objective_label.text = txt
 	_objective_label.add_theme_color_override("font_color", col)
+
+func set_goal_and_cashout_state(
+	goal_name: String,
+	dist_m: float,
+	reloc_sec: float,
+	warn_active: bool,
+	next_goal_name: String,
+	final_phase: bool,
+	holder_team: int,
+	pot_value: float,
+	cashout_sec: float,
+	extract_state: int,
+	scores: Dictionary
+) -> void:
+	if _goal_status_label != null:
+		var parts: Array[String] = ["%s (%.0fm)" % [goal_name, dist_m]]
+		if final_phase:
+			parts.append("2X VALUE")
+		var phase_txt: String = "PLACEMENT" if extract_state == 0 else "ACTIVATION OPEN"
+		parts.append("%s %d:%02d" % [phase_txt, int(cashout_sec) / 60, int(cashout_sec) % 60])
+		parts.append("POT %d" % int(round(pot_value)))
+		parts.append("OWNER: " + ("TEAM %d" % holder_team if holder_team > 0 else "NONE"))
+		if warn_active:
+			parts.append("NEXT: %s" % next_goal_name)
+		_goal_status_label.text = "  |  ".join(parts)
+
+	if _scoreboard_label != null:
+		if scores.is_empty():
+			_scoreboard_label.text = "SCORE: 0"
+		else:
+			var keys: Array = scores.keys()
+			keys.sort()
+			var s_parts: Array[String] = []
+			for tid_v in keys:
+				var tid: int = int(tid_v)
+				s_parts.append("T%d: %d" % [tid, int(scores[tid_v])])
+			_scoreboard_label.text = "SCORE  |  " + "  |  ".join(s_parts)
 
 func _on_player_state_changed(view_name: String, stance_name: String, _carrying: bool) -> void:
 	if _callsign_label != null and _player != null:
@@ -493,6 +567,13 @@ func _process(delta: float) -> void:
 		var deg: int = int(round(_player.get_aim_yaw_deg())) % 360
 		var card: String = _cardinal_for_deg(deg)
 		_compass_label.text = "<   %s  %03d°   >" % [card, deg]
+
+func show_match_end_overlay(winner_text: String, scores_text: String) -> void:
+	if _match_end_panel == null:
+		return
+	_match_end_winner_label.text = winner_text
+	_match_end_scores_label.text = scores_text
+	_match_end_panel.visible = true
 
 func _cardinal_for_deg(deg: int) -> String:
 	var dirs: Array[String] = ["N", "NE", "E", "SE", "S", "SW", "W", "NW"]
