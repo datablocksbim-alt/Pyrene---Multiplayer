@@ -144,6 +144,8 @@ var _nearby_egg: GlowingEasterEgg = null
 var _nearby_extraction_zone: ExtractionZoneController = null
 var carried_egg: GlowingEasterEgg = null
 var is_holding_interact: bool = false
+var selected_primary_weapon: StringName = &"stitcher"
+var selected_trap: StringName = &"none"
 
 var _remote_target_pos: Vector3 = Vector3.ZERO
 var _remote_target_vel: Vector3 = Vector3.ZERO
@@ -1357,12 +1359,20 @@ func _on_vitals_depleted(attacker: int) -> void:
 	var delay: float = 10.0
 	if session_manager != null and session_manager.has_method("get_respawn_delay_sec"):
 		delay = float(session_manager.call("get_respawn_delay_sec"))
+	if is_local_player and get_parent() != null:
+		var hud_node := get_parent().get_node_or_null("PlaytestHUD")
+		if hud_node != null and hud_node.has_method("show_respawn_loadout"):
+			hud_node.call("show_respawn_loadout", delay)
 	if delay < 0.0:
 		# Respawns disabled from 17:00 (1020s): dead player spectates until 20:00
 		return
 	var timer := get_tree().create_timer(delay)
 	timer.timeout.connect(func() -> void:
 		if is_instance_valid(self):
+			if is_local_player and get_parent() != null:
+				var hud_node := get_parent().get_node_or_null("PlaytestHUD")
+				if hud_node != null and hud_node.has_method("hide_respawn_loadout"):
+					hud_node.call("hide_respawn_loadout")
 			var spawn_pt: Vector3 = Vector3(0.0 if peer_id == 1 else 2.6, 0.40, 17.0)
 			if session_manager != null and session_manager.has_method("get_ring_spawn_position"):
 				spawn_pt = session_manager.call("get_ring_spawn_position", peer_id)

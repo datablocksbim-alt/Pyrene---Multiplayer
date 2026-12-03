@@ -80,6 +80,9 @@ var _zone_vignette: ColorRect
 var _match_end_panel: PanelContainer
 var _match_end_winner_label: Label
 var _match_end_scores_label: Label
+var _respawn_panel: PanelContainer
+var _respawn_timer_label: Label
+var _respawn_countdown: float = -1.0
 var _custom_prompt: String = ""
 var _current_spread: float = 6.0
 
@@ -161,6 +164,61 @@ func _ready() -> void:
 	me_vbox.add_child(_match_end_scores_label)
 	_match_end_panel.add_child(me_vbox)
 	root.add_child(_match_end_panel)
+
+	_respawn_panel = PanelContainer.new()
+	_respawn_panel.set_anchors_preset(Control.PRESET_CENTER)
+	_respawn_panel.custom_minimum_size = Vector2(460, 260)
+	_respawn_panel.position = Vector2(-230, -130)
+	_respawn_panel.visible = false
+	_respawn_panel.add_theme_stylebox_override("panel", _make_card_style())
+	var rp_vbox := VBoxContainer.new()
+	rp_vbox.alignment = BoxContainer.ALIGNMENT_CENTER
+	rp_vbox.add_theme_constant_override("separation", 10)
+	_respawn_timer_label = _make_label("RESPAWNING IN 10s", 20, Color(1.0, 0.86, 0.32))
+	_respawn_timer_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	rp_vbox.add_child(_respawn_timer_label)
+
+	var gun_row := HBoxContainer.new()
+	gun_row.alignment = BoxContainer.ALIGNMENT_CENTER
+	gun_row.add_child(_make_label("GUN: ", 14, Color.WHITE))
+	for g_name in ["STITCHER", "ANVIL"]:
+		var btn := Button.new()
+		btn.text = g_name
+		btn.pressed.connect(func() -> void:
+			if _player != null:
+				_player.selected_primary_weapon = &"anvil" if g_name == "ANVIL" else &"stitcher"
+		)
+		gun_row.add_child(btn)
+	rp_vbox.add_child(gun_row)
+
+	var throw_row := HBoxContainer.new()
+	throw_row.alignment = BoxContainer.ALIGNMENT_CENTER
+	throw_row.add_child(_make_label("THROWABLE: ", 14, Color.WHITE))
+	for t_name in ["SMOKE", "FRAG", "VACUUM", "NOISE"]:
+		var btn := Button.new()
+		btn.text = t_name
+		btn.pressed.connect(func() -> void:
+			if _player != null:
+				_player.active_grenade_kind = StringName(t_name.to_lower())
+		)
+		throw_row.add_child(btn)
+	rp_vbox.add_child(throw_row)
+
+	var trap_row := HBoxContainer.new()
+	trap_row.alignment = BoxContainer.ALIGNMENT_CENTER
+	trap_row.add_child(_make_label("TRAP: ", 14, Color.WHITE))
+	for tr_name in ["NONE", "MINE", "TRIPWIRE"]:
+		var btn := Button.new()
+		btn.text = tr_name
+		btn.pressed.connect(func() -> void:
+			if _player != null:
+				_player.selected_trap = StringName(tr_name.to_lower())
+		)
+		trap_row.add_child(btn)
+	rp_vbox.add_child(trap_row)
+
+	_respawn_panel.add_child(rp_vbox)
+	root.add_child(_respawn_panel)
 
 	# 2. Top-Center Minimal Compass, Timer, Swarm Alert & Extraction Objective
 	var top_box := VBoxContainer.new()
@@ -521,6 +579,12 @@ func _on_confirmed_hit(hit_kind: StringName) -> void:
 	_crosshair.queue_redraw()
 
 func _process(delta: float) -> void:
+	if _respawn_panel != null and _respawn_panel.visible:
+		if _respawn_countdown > 0.0:
+			_respawn_countdown = maxf(0.0, _respawn_countdown - delta)
+			_respawn_timer_label.text = "RESPAWNING IN %ds — EDIT LOADOUT" % int(ceil(_respawn_countdown))
+		elif _respawn_countdown < 0.0:
+			_respawn_timer_label.text = "SPECTATING (RESPAWNS DISABLED)"
 	if _player == null or not is_instance_valid(_player):
 		return
 
@@ -567,6 +631,22 @@ func _process(delta: float) -> void:
 		var deg: int = int(round(_player.get_aim_yaw_deg())) % 360
 		var card: String = _cardinal_for_deg(deg)
 		_compass_label.text = "<   %s  %03d°   >" % [card, deg]
+
+func show_respawn_loadout(delay_sec: float) -> void:
+	if _respawn_panel == null:
+		return
+	_respawn_countdown = delay_sec
+	_respawn_panel.visible = true
+	if DisplayServer.get_name() != "headless":
+		Input.set_mouse_mode(Input.MOUSE_MODE_VISIBLE)
+
+func hide_respawn_loadout() -> void:
+	if _respawn_panel == null:
+		return
+	_respawn_countdown = -1.0
+	_respawn_panel.visible = false
+	if DisplayServer.get_name() != "headless":
+		Input.set_mouse_mode(Input.MOUSE_MODE_CAPTURED)
 
 func show_match_end_overlay(winner_text: String, scores_text: String) -> void:
 	if _match_end_panel == null:
