@@ -178,7 +178,7 @@ static func ensure_input_actions() -> void:
 		&"throw_grenade": [KEY_G],
 		&"radial_menu": [KEY_TAB],
 		&"switch_shoulder": [KEY_Q, KEY_H],
-		&"voice_ptt": [KEY_V],
+		&"voice_ptt": [KEY_T],
 		&"interact": [KEY_E],
 		&"drop_carried": [KEY_X],
 		&"toggle_view": [KEY_V],
@@ -1378,13 +1378,7 @@ func _on_unshielded_flinch(_amount: float, _attacker: int) -> void:
 
 func apply_selected_loadout() -> void:
 	if weapon_state != null:
-		if selected_primary_weapon == &"anvil":
-			weapon_state.weapon_name = "ANVIL"
-			weapon_state.is_automatic = false
-		else:
-			weapon_state.weapon_name = "STITCHER BULLPUP"
-			weapon_state.is_automatic = true
-		weapon_state.ammo_changed.emit(weapon_state.mag_ammo, weapon_state.reserve_ammo, weapon_state.is_reloading)
+		weapon_state.switch_weapon(selected_primary_weapon)
 	_emit_tactical_counts()
 
 func _on_vitals_depleted(attacker: int) -> void:
