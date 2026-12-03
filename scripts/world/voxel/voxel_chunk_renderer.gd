@@ -6,7 +6,7 @@ class_name VoxelChunkRenderer
 ## Listens to VoxelChunkStore updates and selectively rebuilds only modified/dirty chunks.
 
 @export var use_greedy_meshing: bool = true
-@export var max_chunk_updates_per_frame: int = 3
+@export var max_chunk_updates_per_frame: int = 2
 ## [Guessing] main-thread start budget; one chunk may overrun it.
 @export_range(0.1, 50.0, 0.1) var rebuild_budget_ms := 4.0
 var last_frame_rebuilds: Array[Dictionary] = []
