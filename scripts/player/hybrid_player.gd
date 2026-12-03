@@ -101,6 +101,8 @@ var _smoothed_head_y: float = THIRD_PERSON_HEAD_HEIGHT
 
 var _spring_arm: SpringArm3D
 var _camera: Camera3D
+var _voice_player_3d: AudioStreamPlayer3D = null
+var _voice_playback: AudioStreamGeneratorPlayback = null
 
 var _visual_root: Node3D
 var _skeleton: Skeleton3D
@@ -176,6 +178,7 @@ static func ensure_input_actions() -> void:
 		&"throw_grenade": [KEY_G],
 		&"radial_menu": [KEY_TAB],
 		&"switch_shoulder": [KEY_Q, KEY_H],
+		&"voice_ptt": [KEY_V],
 		&"interact": [KEY_E],
 		&"drop_carried": [KEY_X],
 		&"toggle_view": [KEY_V],
@@ -291,6 +294,28 @@ func _setup_remote_badge() -> void:
 	tag.outline_modulate = Color(0.0, 0.0, 0.0, 0.85)
 	tag.position = Vector3(0.0, 2.02, 0.0)
 	add_child(tag)
+
+	_voice_player_3d = AudioStreamPlayer3D.new()
+	_voice_player_3d.name = "ProximityVoice3D"
+	var gen := AudioStreamGenerator.new()
+	gen.mix_rate = AudioServer.get_mix_rate()
+	gen.buffer_length = 0.25
+	_voice_player_3d.stream = gen
+	_voice_player_3d.max_distance = 38.0
+	_voice_player_3d.unit_size = 6.0
+	_voice_player_3d.position = Vector3(0.0, 1.55, 0.0)
+	add_child(_voice_player_3d)
+	_voice_player_3d.play()
+	_voice_playback = _voice_player_3d.get_stream_playback() as AudioStreamGeneratorPlayback
+
+func push_voice_samples(samples: PackedFloat32Array) -> void:
+	if _voice_playback == null or samples.is_empty():
+		return
+	var avail: int = _voice_playback.get_frames_available()
+	var count: int = mini(avail, samples.size())
+	for i in range(count):
+		var s: float = samples[i]
+		_voice_playback.push_frame(Vector2(s, s))
 
 func _setup_character_visual() -> void:
 	_visual_root = Node3D.new()

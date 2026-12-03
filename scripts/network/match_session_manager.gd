@@ -31,6 +31,10 @@ var players: Dictionary = {}
 ## team_id (int) -> int
 var team_scores: Dictionary = {}
 var goal_tuning: GoalTuning = preload("res://data/goal_tuning.tres")
+var voice_enabled: bool = true
+var voice_push_to_talk: bool = false # false = open mic (VAD), true = hold [V]
+var _voice_mic_player: AudioStreamPlayer = null
+var _voice_capture: AudioEffectCapture = null
 var _throwable_seq: int = 0
 var _sync_accum: float = 0.0
 var _player_script: Script = preload("res://scripts/player/hybrid_player.gd")
@@ -56,6 +60,51 @@ func _ready() -> void:
 	multiplayer.connected_to_server.connect(_on_connected_to_server)
 	multiplayer.connection_failed.connect(_on_connection_failed)
 	multiplayer.server_disconnected.connect(_on_server_disconnected)
+	_setup_voice_capture()
+
+func _setup_voice_capture() -> void:
+	if DisplayServer.get_name() == "headless":
+		return
+	var bus_idx: int = AudioServer.get_bus_index(&"VoiceCapture")
+	if bus_idx < 0 or AudioServer.get_bus_effect_count(bus_idx) <= 0:
+		return
+	_voice_capture = AudioServer.get_bus_effect(bus_idx, 0) as AudioEffectCapture
+	_voice_mic_player = AudioStreamPlayer.new()
+	_voice_mic_player.name = "VoiceMicInput"
+	_voice_mic_player.stream = AudioStreamMicrophone.new()
+	_voice_mic_player.bus = &"VoiceCapture"
+	add_child(_voice_mic_player)
+	_voice_mic_player.play()
+
+func _process(_delta: float) -> void:
+	if _voice_capture == null or not voice_enabled or not _has_remote_peers():
+		if _voice_capture != null:
+			_voice_capture.clear_buffer()
+		return
+	if voice_push_to_talk and not Input.is_action_pressed(&"voice_ptt"):
+		_voice_capture.clear_buffer()
+		return
+	var avail: int = _voice_capture.get_frames_available()
+	if avail < 512:
+		return
+	var stereo: PackedVector2Array = _voice_capture.get_buffer(mini(avail, 2048))
+	var mono := PackedFloat32Array()
+	mono.resize(stereo.size())
+	var peak: float = 0.0
+	for i in range(stereo.size()):
+		var v: float = (stereo[i].x + stereo[i].y) * 0.5
+		mono[i] = v
+		peak = maxf(peak, absf(v))
+	if not voice_push_to_talk and peak < 0.012:
+		return
+	_rpc_voice_packet.rpc(mono)
+
+@rpc("any_peer", "call_remote", "unreliable")
+func _rpc_voice_packet(samples: PackedFloat32Array) -> void:
+	var sender: int = multiplayer.get_remote_sender_id()
+	var p: HybridPlayer = get_player(sender)
+	if p != null and p.has_method("push_voice_samples"):
+		p.push_voice_samples(samples)
 
 func bootstrap_from_cmdline() -> void:
 	var args: PackedStringArray = OS.get_cmdline_user_args()

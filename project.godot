@@ -11,10 +11,15 @@ config_version=5
 [application]
 
 config/name="Pyrene World"
-run/main_scene="res://scenes/arena/hybrid_test_arena.tscn"
+run/main_scene="res://scenes/arena/city_playtest.tscn"
 config/features=PackedStringArray("4.7", "Forward Plus")
 run/max_fps=60
 config/icon="res://icon.svg"
+
+[audio]
+
+driver/enable_input=true
+buses/default_bus_layout="res://default_bus_layout.tres"
 
 [display]
 
@@ -22,6 +27,10 @@ window/size/viewport_width=1280
 window/size/viewport_height=720
 window/stretch/mode="canvas_items"
 window/stretch/aspect="expand"
+
+[editor_plugins]
+
+enabled=PackedStringArray("res://addons/terrain_3d/plugin.cfg")
 
 [input]
 
