@@ -1379,6 +1379,8 @@ func _on_vitals_depleted(attacker: int) -> void:
 			global_position = spawn_pt
 			velocity = Vector3.ZERO
 			refill_loadout()
+			if weapon_state != null:
+				weapon_state.is_automatic = (selected_primary_weapon == &"stitcher")
 			if vitals != null:
 				vitals.invulnerable_timer = 3.0
 	)
