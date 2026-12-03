@@ -116,10 +116,16 @@ func _activate() -> void:
 	if noise_bus != null:
 		if grenade_kind == &"frag":
 			noise_bus.emit_noise(pos, NoiseEventBus.RADIUS_EXPLOSION, NoiseEventBus.TIER_COMBAT_LETHAL, 1, &"explosion")
+		elif grenade_kind == &"noise":
+			noise_bus.emit_noise(pos, 48.0, NoiseEventBus.TIER_COMBAT_LETHAL, 1, &"noise_grenade")
+		elif grenade_kind == &"vacuum":
+			noise_bus.emit_noise(pos, 24.0, NoiseEventBus.TIER_MOVEMENT_LOUD, 1, &"vacuum_implosion")
 		else:
 			noise_bus.emit_noise(pos, 20.0, NoiseEventBus.TIER_MOVEMENT_LOUD, 1, &"smoke_pop")
 	if grenade_kind == &"frag":
 		_apply_authoritative_frag_blast(pos)
+	elif grenade_kind == &"vacuum" and voxel_adapter != null:
+		voxel_adapter.carve_cylinder(pos - Vector3(0.0, 3.0, 0.0), 3.0, 6.0, 0.05, null, 128, 8.0)
 	activated.emit(self, pos)
 	if multiplayer.has_multiplayer_peer() and multiplayer.get_peers().size() > 0:
 		activate_effect.rpc(pos, String(grenade_kind))
@@ -155,8 +161,10 @@ func activate_effect(world_pos: Vector3, kind_str: String = "smoke") -> void:
 	if is_inside_tree():
 		global_position = world_pos
 
-	if kind_str == "frag":
+	if kind_str == "frag" or kind_str == "vacuum":
 		_spawn_frag_explosion_fx(world_pos)
+	elif kind_str == "noise":
+		ImpactEffect.play_procedural_3d(self, &"hit_marker", 0.0)
 	else:
 		_spawn_smoke_effect(world_pos)
 
