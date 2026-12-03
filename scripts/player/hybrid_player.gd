@@ -1351,6 +1351,17 @@ func _on_unshielded_flinch(_amount: float, _attacker: int) -> void:
 		var yaw_sign: float = -1.0 if (vitals.flinch_count % 2 == 0) else 1.0
 		camera_rig.add_camera_impulse(0.028, 0.016 * yaw_sign)
 
+func apply_selected_loadout() -> void:
+	if weapon_state != null:
+		if selected_primary_weapon == &"anvil":
+			weapon_state.weapon_name = "ANVIL"
+			weapon_state.is_automatic = false
+		else:
+			weapon_state.weapon_name = "STITCHER BULLPUP"
+			weapon_state.is_automatic = true
+		weapon_state.ammo_changed.emit(weapon_state.mag_ammo, weapon_state.reserve_ammo, weapon_state.is_reloading)
+	_emit_tactical_counts()
+
 func _on_vitals_depleted(attacker: int) -> void:
 	if is_carrying_heavy_item():
 		if session_manager != null and session_manager.has_method("notify_carrier_killed"):
@@ -1379,8 +1390,7 @@ func _on_vitals_depleted(attacker: int) -> void:
 			global_position = spawn_pt
 			velocity = Vector3.ZERO
 			refill_loadout()
-			if weapon_state != null:
-				weapon_state.is_automatic = (selected_primary_weapon == &"stitcher")
+			apply_selected_loadout()
 			if vitals != null:
 				vitals.invulnerable_timer = 3.0
 	)

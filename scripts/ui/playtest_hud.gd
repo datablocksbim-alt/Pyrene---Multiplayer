@@ -187,6 +187,7 @@ func _ready() -> void:
 		btn.pressed.connect(func() -> void:
 			if _player != null:
 				_player.selected_primary_weapon = &"anvil" if g_name == "ANVIL" else &"stitcher"
+				_player.apply_selected_loadout()
 		)
 		gun_row.add_child(btn)
 	rp_vbox.add_child(gun_row)
@@ -200,6 +201,7 @@ func _ready() -> void:
 		btn.pressed.connect(func() -> void:
 			if _player != null:
 				_player.active_grenade_kind = StringName(t_name.to_lower())
+				_player.apply_selected_loadout()
 		)
 		throw_row.add_child(btn)
 	rp_vbox.add_child(throw_row)
